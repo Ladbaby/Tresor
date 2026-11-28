@@ -89,68 +89,78 @@ func looksLikeUsage(m map[string]interface{}) bool {
 	return false
 }
 
+// cacheReadAliases returns the prompt-cache hit count under whichever alias
+// the upstream used, and whether that count is a *subset* of the prompt total
+// rather than a figure reported beside a fresh-input count.
+//
+// Anthropic names it cache_read_input_tokens and excludes it from input_tokens.
+// OpenAI names it cached_tokens (Chat Completions) or
+// input_tokens_details.cached_tokens (Responses) and includes it in the prompt
+// total. Gemini names it cachedContentTokenCount and also includes it.
+//
+// Anthropic-shaped gateways run by other vendors (Qwen's /v1/messages endpoint,
+// for one) emit both spellings for the same hit count. They are aliases, never
+// two separate amounts of cached prompt — adding them doubles the hits and
+// pushes the cache-hit rate above 100%. The explicit Anthropic field wins so
+// the fresh-input convention is preserved.
+func cacheReadAliases(m map[string]interface{}) (int64, bool, bool) {
+	if v, ok := m["cache_read_input_tokens"]; ok {
+		return asInt64(v), false, true
+	}
+	if v, ok := m["cached_tokens"]; ok {
+		return asInt64(v), true, true
+	}
+	if details, ok := m["prompt_tokens_details"].(map[string]interface{}); ok {
+		if v, ok := details["cached_tokens"]; ok {
+			return asInt64(v), true, true
+		}
+	}
+	// Responses API (e.g. ChatGPT/Codex) nests the count under
+	// input_tokens_details.cached_tokens.
+	if details, ok := m["input_tokens_details"].(map[string]interface{}); ok {
+		if v, ok := details["cached_tokens"]; ok {
+			return asInt64(v), true, true
+		}
+	}
+	if v, ok := m["cachedContentTokenCount"]; ok {
+		return asInt64(v), true, true
+	}
+	return 0, false, false
+}
+
 // usageFromMap converts a decoded JSON usage map into a UsageBlock. All
 // fields are pointers so we can preserve "absent" semantics: a stream
 // that reported only one side of the usage on a particular event keeps
 // the other side unset so a later merge doesn't clobber a non-zero
 // value with a zero default.
+//
+// Every recognised spelling of the cache-hit count collapses into
+// CacheReadTokens, and InputTokens always ends up holding only the freshly
+// processed prompt. That single convention is what makes the hit rate
+// cached/(input+cached+creation) correct for all four formats.
 func usageFromMap(m map[string]interface{}) *UsageBlock {
 	u := &UsageBlock{}
 	for k, v := range m {
 		switch k {
-		case "input_tokens":
+		case "input_tokens", "prompt_tokens", "promptTokenCount":
 			u.InputTokens = ptrInt(asInt64(v))
-		case "output_tokens", "completion_tokens":
+		case "output_tokens", "completion_tokens", "candidatesTokenCount":
 			u.OutputTokens = ptrInt(asInt64(v))
 		case "cache_creation_input_tokens":
 			u.CacheCreationTokens = ptrInt(asInt64(v))
-		case "cache_read_input_tokens":
-			u.CacheReadTokens = ptrInt(asInt64(v))
-		case "cached_tokens":
-			u.CachedTokens = ptrInt(asInt64(v))
-		case "prompt_tokens":
-			// OpenAI Chat Completions: prompt_tokens already counts
-			// cached tokens, so we treat it as input_tokens for the
-			// cache-rate calculation in CacheHitRate.
-			u.InputTokens = ptrInt(asInt64(v))
 		}
 	}
-	// Also accept the nested prompt_tokens_details.cached_tokens shape.
-	if details, ok := m["prompt_tokens_details"].(map[string]interface{}); ok {
-		if v, ok := details["cached_tokens"]; ok {
-			u.CachedTokens = ptrInt(asInt64(v))
-		}
+	cached, isSubsetOfInput, present := cacheReadAliases(m)
+	if !present {
+		return u
 	}
-	// Responses API (e.g. ChatGPT/Codex) puts the cached count under
-	// input_tokens_details.cached_tokens. Its input_tokens is the total prompt
-	// size (including cache reads), while Tresor normalizes all formats to
-	// Anthropic semantics: InputTokens is only newly processed input and
-	// CachedTokens is kept separately. Do not subtract malformed counts where
-	// cached exceeds total — preserving the reported input is safer than
-	// recording a negative fresh-input value.
-	if details, ok := m["input_tokens_details"].(map[string]interface{}); ok {
-		if v, ok := details["cached_tokens"]; ok {
-			cached := asInt64(v)
-			// Convert the Responses-specific field to the canonical cache-read
-			// field. This makes persisted stats and the web UI use the same
-			// Anthropic-style fresh-input convention.
-			u.CacheReadTokens = ptrInt(cached)
-			if u.InputTokens != nil && cached >= 0 && cached <= *u.InputTokens {
-				fresh := *u.InputTokens - cached
-				u.InputTokens = ptrInt(fresh)
-			}
-		}
-	}
-	// Gemini: usageMetadata field names are camelCase.
-	for k, v := range m {
-		switch k {
-		case "promptTokenCount":
-			u.InputTokens = ptrInt(asInt64(v))
-		case "candidatesTokenCount":
-			u.OutputTokens = ptrInt(asInt64(v))
-		case "cachedContentTokenCount":
-			u.CacheReadTokens = ptrInt(asInt64(v))
-		}
+	u.CacheReadTokens = ptrInt(cached)
+	// When the count is a subset of the reported prompt total, subtract it so
+	// InputTokens means "freshly processed" everywhere downstream. A malformed
+	// count (cached > total, or negative) is left alone: preserving the reported
+	// total is safer than inventing a negative fresh-input value.
+	if isSubsetOfInput && u.InputTokens != nil && cached >= 0 && cached <= *u.InputTokens {
+		u.InputTokens = ptrInt(*u.InputTokens - cached)
 	}
 	return u
 }

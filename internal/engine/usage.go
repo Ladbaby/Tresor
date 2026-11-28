@@ -34,11 +34,10 @@ type UsageBlock struct {
 	// downstream's prompt cache (Anthropic).
 	CacheReadTokens *int64 `json:"cache_read_input_tokens,omitempty"`
 
-	// CachedTokens is the equivalent of CacheReadTokens for the
-	// OpenAI Chat Completions / Responses API. It lives in a different
-	// field name because the formats have different conventions; the
-	// web UI's normalizeUsage maps this back to cache_read_input_tokens
-	// for display, so both shapes collapse to the same metric.
+	// CachedTokens is a legacy alias for CacheReadTokens, kept so usage
+	// blocks captured before the scraper collapsed the spellings still
+	// read correctly. The scraper now always populates CacheReadTokens;
+	// a block carrying both holds one hit count reported twice, not two.
 	CachedTokens *int64 `json:"cached_tokens,omitempty"`
 }
 
@@ -72,23 +71,32 @@ func (u *UsageBlock) Merge(o *UsageBlock) {
 	}
 }
 
-// CachedTotal returns the total number of prompt-cache tokens served
-// from cache on this request, unifying Anthropic and OpenAI shapes.
+// CachedTotal returns the number of prompt tokens served from cache on this
+// request. The two fields are aliases for one count — an upstream that spells
+// it both ways (Qwen's Anthropic endpoint emits cache_read_input_tokens and
+// prompt_tokens_details.cached_tokens for the same hits) must not be counted
+// twice, or the hit rate exceeds 100%.
 func (u *UsageBlock) CachedTotal() int64 {
-	var n int64
+	if u == nil {
+		return 0
+	}
 	if u.CacheReadTokens != nil {
-		n += *u.CacheReadTokens
+		return *u.CacheReadTokens
 	}
 	if u.CachedTokens != nil {
-		n += *u.CachedTokens
+		return *u.CachedTokens
 	}
-	return n
+	return 0
 }
 
 // CacheHitRate computes the cache-hit rate as a fraction in [0.0, 1.0].
 // The denominator is the total prompt size — cached + fresh + newly
 // created — because every token had to be processed one way or another,
 // and the cached portion reflects hits.
+//
+// InputTokens is always the fresh portion: usageFromMap subtracts the cached
+// subset for the formats that report a prompt total, so one formula serves all
+// four wire formats.
 //
 // Returns (nil, false) when no cache-relevant field is present (the
 // caller should treat that as "no information"). If cache info is
@@ -115,16 +123,6 @@ func (u *UsageBlock) CacheHitRate() (*float64, bool) {
 	}
 	if u.CacheCreationTokens != nil {
 		creation = *u.CacheCreationTokens
-	}
-	if u.CachedTokens != nil && u.InputTokens != nil {
-		// OpenAI-style: prompt_tokens already includes the cached
-		// portion. Denominator is just the prompt size, not a sum.
-		denom := float64(input)
-		if denom <= 0 {
-			return nil, false
-		}
-		r := math.Round((float64(*u.CachedTokens)/denom)*10000) / 10000
-		return &r, true
 	}
 	denom := float64(cached) + float64(input) + float64(creation)
 	if denom <= 0 {

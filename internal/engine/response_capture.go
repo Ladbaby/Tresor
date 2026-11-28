@@ -80,10 +80,9 @@ func (e *Engine) recordAndCapture(entry *RequestLogEntry, reqBody, respBody []by
 		}
 		if entry.Usage.CacheReadTokens != nil {
 			cacheRead = *entry.Usage.CacheReadTokens
-		}
-		// OpenAI's cached_tokens is the equivalent of Anthropic's cache_read.
-		if entry.Usage.CachedTokens != nil {
-			cacheRead += *entry.Usage.CachedTokens
+		} else if entry.Usage.CachedTokens != nil {
+			// Legacy alias for the same hit count, not an additional one.
+			cacheRead = *entry.Usage.CachedTokens
 		}
 		var decodeTokens, decodeDuration, decodeCount int64
 		if entry.DecodeTokens != nil && entry.DecodeDurationMS != nil {

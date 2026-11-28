@@ -31,14 +31,16 @@ func TestUsageFromResponseBody_OpenAIChat(t *testing.T) {
 	if !ok || u == nil {
 		t.Fatalf("expected usage block")
 	}
-	if u.InputTokens == nil || *u.InputTokens != 100 {
-		t.Errorf("input_tokens (from prompt_tokens): got %v, want 100", u.InputTokens)
+	// prompt_tokens is the whole prompt; the cached subset is removed so
+	// InputTokens means "freshly processed" as it does for Anthropic.
+	if u.InputTokens == nil || *u.InputTokens != 9 {
+		t.Errorf("input_tokens (fresh part of prompt_tokens): got %v, want 9", u.InputTokens)
 	}
 	if u.OutputTokens == nil || *u.OutputTokens != 50 {
 		t.Errorf("output_tokens (from completion_tokens): got %v, want 50", u.OutputTokens)
 	}
-	if u.CachedTokens == nil || *u.CachedTokens != 91 {
-		t.Errorf("cached_tokens (from prompt_tokens_details): got %v, want 91", u.CachedTokens)
+	if u.CacheReadTokens == nil || *u.CacheReadTokens != 91 {
+		t.Errorf("cache_read_input_tokens (from prompt_tokens_details): got %v, want 91", u.CacheReadTokens)
 	}
 }
 
@@ -48,8 +50,8 @@ func TestUsageFromResponseBody_Gemini(t *testing.T) {
 	if !ok || u == nil {
 		t.Fatalf("expected usage block")
 	}
-	if u.InputTokens == nil || *u.InputTokens != 1000 {
-		t.Errorf("input_tokens: got %v, want 1000", u.InputTokens)
+	if u.InputTokens == nil || *u.InputTokens != 90 {
+		t.Errorf("input_tokens (fresh part of promptTokenCount): got %v, want 90", u.InputTokens)
 	}
 	if u.CacheReadTokens == nil || *u.CacheReadTokens != 910 {
 		t.Errorf("cache_read_input_tokens (from cachedContentTokenCount): got %v, want 910", u.CacheReadTokens)
@@ -185,9 +187,9 @@ func TestUsageBlock_CacheHitRate_Anthropic(t *testing.T) {
 // cached_tokens shape gives the same rate as the corresponding Anthropic
 // shape.
 func TestUsageBlock_CacheHitRate_OpenAI(t *testing.T) {
-	u := &UsageBlock{
-		InputTokens:  ptrInt(100),
-		CachedTokens: ptrInt(91),
+	u, ok := UsageFromResponseBody([]byte(`{"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":91}}}`))
+	if !ok || u == nil {
+		t.Fatal("expected usage block")
 	}
 	got, ok := u.CacheHitRate()
 	if !ok {
@@ -195,6 +197,39 @@ func TestUsageBlock_CacheHitRate_OpenAI(t *testing.T) {
 	}
 	if absDiff(*got, 0.91) > 1e-4 {
 		t.Fatalf("rate = %v, want 0.91", *got)
+	}
+}
+
+// TestUsageBlock_CacheHitRate_AliasedCacheCountNotDoubleCounted is the
+// regression for a Qwen /v1/messages stream: its message_delta reports the
+// same 17016 cache hits under both cache_read_input_tokens and
+// prompt_tokens_details.cached_tokens. Summing the aliases produced a rate
+// far above 100% (and doubled the cached tokens persisted to the dashboard).
+func TestUsageBlock_CacheHitRate_AliasedCacheCountNotDoubleCounted(t *testing.T) {
+	start := []byte(`{"type":"message_start","message":{"usage":{"input_tokens":16319,"output_tokens":0}}}`)
+	delta := []byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":7,"output_tokens":138,"cache_creation_input_tokens":833,"cache_read_input_tokens":17016,"cache_creation":{"ephemeral_5m_input_tokens":833,"ephemeral_1h_input_tokens":0},"prompt_tokens_details":{"cached_tokens":17016}}}`)
+	acc := &UsageBlock{}
+	for _, event := range [][]byte{start, delta} {
+		u, ok := UsageFromResponseBody(event)
+		if !ok || u == nil {
+			t.Fatalf("expected usage from event %s", event)
+		}
+		acc.Merge(u)
+	}
+	if got := acc.CachedTotal(); got != 17016 {
+		t.Fatalf("cached total = %d, want 17016 (aliases counted once)", got)
+	}
+	rate, ok := acc.CacheHitRate()
+	if !ok || rate == nil {
+		t.Fatal("expected a cache hit rate")
+	}
+	// Fresh input is the final 7, cache writes 833, hits 17016.
+	want := 17016.0 / (7.0 + 833.0 + 17016.0)
+	if absDiff(*rate, want) > 1e-4 {
+		t.Fatalf("rate = %v, want %v", *rate, want)
+	}
+	if *rate > 1 {
+		t.Fatalf("cache hit rate above 100%%: %v", *rate)
 	}
 }
 

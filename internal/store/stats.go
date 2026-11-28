@@ -509,26 +509,27 @@ func (s *Store) TimeSeries(q StatsQuery, bucketSize string) ([]TimeSeriesPoint, 
 func (s *Store) TotalStats(q StatsQuery) (input, output, requests int64, cacheHitRate *float64, err error) {
 	fromKey := bucketKey(q.From)
 	toKey := bucketKey(q.To)
-	var totalCacheRead int64
+	var totalCacheRead, totalCacheCreation int64
 
 	row := s.db.QueryRow(`
 		SELECT COALESCE(SUM(input_tokens), 0),
 		       COALESCE(SUM(output_tokens), 0),
 		       COALESCE(SUM(request_count), 0),
 		       COALESCE(SUM(cache_read), 0),
-		       COALESCE(SUM(cache_hit_count), 0)
+		       COALESCE(SUM(cache_creation), 0)
 		FROM usage_stats
 		WHERE bucket >= ? AND bucket <= ?
 	`, fromKey, toKey)
-	if err := row.Scan(&input, &output, &requests, &totalCacheRead, new(int64)); err != nil {
+	if err := row.Scan(&input, &output, &requests, &totalCacheRead, &totalCacheCreation); err != nil {
 		return 0, 0, 0, nil, fmt.Errorf("total stats: %w", err)
 	}
 
 	if totalCacheRead > 0 {
-		// rate = cache_read / (input_tokens + cache_read)
-		// This matches the semantics of UsageBlock.CacheHitRate:
-		// input_tokens is the non-cached portion, cache_read fills the rest.
-		denom := input + totalCacheRead
+		// rate = cache_read / (input_tokens + cache_read + cache_creation)
+		// This matches the semantics of UsageBlock.CacheHitRate: input_tokens
+		// is the non-cached portion, and cache writes are prompt tokens that
+		// had to be processed rather than served from cache.
+		denom := input + totalCacheRead + totalCacheCreation
 		if denom > 0 {
 			rate := float64(totalCacheRead) / float64(denom)
 			return input, output, requests, &rate, nil

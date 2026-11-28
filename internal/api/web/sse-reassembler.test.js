@@ -239,6 +239,49 @@ function eq(name, got, want) {
     eq('responses cache: malformed cached count is retained', malformed.cache_read_input_tokens, 101);
 }
 
+// ---------- Aliased cache counts (Qwen /v1/messages) ----------
+
+{
+    // Qwen's Anthropic-shaped endpoint reports the same 17016 cache hits under
+    // both cache_read_input_tokens and prompt_tokens_details.cached_tokens.
+    // Treating them as two amounts pushed the Logs hit rate past 100%.
+    const aliased = {
+        input_tokens: 7, output_tokens: 138,
+        cache_creation_input_tokens: 833,
+        cache_read_input_tokens: 17016, cached_tokens: 17016,
+    };
+    const rate = window.cacheRateFromUsage(aliased);
+    check('aliased cache: rate stays within 100%', rate <= 1, 'rate=' + rate);
+    check('aliased cache: hits counted once',
+        Math.abs(rate - 17016 / (7 + 833 + 17016)) < 0.00001, 'rate=' + rate);
+    const normalized = window.normalizeUsage(aliased);
+    eq('aliased cache: Anthropic fresh input left alone', normalized.input_tokens, 7);
+    eq('aliased cache: single cached count', normalized.cache_read_input_tokens, 17016);
+
+    // The same stream through the reassembler must agree with the Logs tab.
+    const stream =
+        'event: message_start\ndata: {"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":16319,"output_tokens":0}}}\n\n' +
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":7,"output_tokens":138,"cache_creation_input_tokens":833,"cache_read_input_tokens":17016,"prompt_tokens_details":{"cached_tokens":17016}}}\n\n' +
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    const r = new SSEReassembler();
+    r.feed(stream);
+    const snap = r.reconstruct();
+    const snapRate = window.cacheRateFromUsage(window.normalizeUsage(snap.usage));
+    check('aliased cache: stream rate matches Logs rate',
+        Math.abs(snapRate - rate) < 0.00001, 'stream=' + snapRate + ' logs=' + rate);
+
+    // OpenAI Chat and Gemini report a prompt total; the cached subset is
+    // removed so every format shares one denominator.
+    const chat = window.normalizeUsage({ prompt_tokens: 100, completion_tokens: 9, prompt_tokens_details: { cached_tokens: 91 } });
+    eq('chat cache: fresh input excludes cached subset', chat.input_tokens, 9);
+    check('chat cache: rate matches Anthropic equivalent',
+        Math.abs(window.cacheRateFromUsage(chat) - 0.91) < 0.00001);
+    const gemini = window.normalizeUsage({ promptTokenCount: 1000, candidatesTokenCount: 50, cachedContentTokenCount: 910 });
+    eq('gemini cache: fresh input excludes cached subset', gemini.input_tokens, 90);
+    check('gemini cache: rate matches Anthropic equivalent',
+        Math.abs(window.cacheRateFromUsage(gemini) - 0.91) < 0.00001);
+}
+
 // ---------- Gemini streaming ----------
 
 {

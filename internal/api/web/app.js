@@ -306,13 +306,17 @@ function iconHTMLFor(item) {
 
 // Cache hit rate formatted string for a single row. `captureOn` controls the
 // "N/A" fallback when payload capture is disabled; `cached` is the cache_read
-// token count; `inTok` is the input token count for the same row.
-function formatCacheCell(captureOn, cached, inTok) {
+// token count, `created` the cache-write count, and `inTok` the fresh input
+// token count for the same row. Cache writes are prompt tokens that were
+// processed rather than served from cache, so they belong in the denominator —
+// same definition as the Logs tab and UsageBlock.CacheHitRate.
+function formatCacheCell(captureOn, cached, inTok, created) {
     if (!captureOn) {
         return '<span class="summary-na">N/A</span>';
     }
-    if (inTok + cached > 0 && cached > 0) {
-        const rate = (cached / (inTok + cached) * 100);
+    const denom = inTok + cached + (created || 0);
+    if (denom > 0 && cached > 0) {
+        const rate = (cached / denom * 100);
         return rate.toFixed(1) + '%';
     }
     return '0.0%';
@@ -6201,7 +6205,7 @@ function renderDashboardModels(models, captureOn) {
         const mTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (mTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, m.cache_read_tokens || 0, inTok);
+        const cacheCell = formatCacheCell(captureOn, m.cache_read_tokens || 0, inTok, m.cache_creation_tokens || 0);
 
         const modelName = m.model || m.downstream_id || '—';
 
@@ -6240,7 +6244,7 @@ function renderDashboardProviders(providers, captureOn) {
         const pTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (pTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok);
+        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok, p.cache_creation_tokens || 0);
 
         // Display the human-friendly Name, falling back to downstream_id
         // for orphaned rows (defensive only). Icon resolves via the Name
@@ -6285,7 +6289,7 @@ function renderDashboardIPs(ips, captureOn) {
         const pTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (pTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok);
+        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok, p.cache_creation_tokens || 0);
 
         const ipLabel = p.client_ip || '—';
 

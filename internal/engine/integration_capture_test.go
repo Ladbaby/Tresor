@@ -26,8 +26,12 @@ func TestTaskSummaryUsageDoesNotCountAsAnotherGeneration(t *testing.T) {
 	w.Write([]byte("data: {\"tresorbot\":{\"usage_scope\":\"task\",\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":80}}}}\n\ndata: [DONE]\n\n"))
 	finish(true)
 	e.publishRequest(entry)
-	if entry.Usage == nil || *entry.Usage.InputTokens != 100 || *entry.Usage.OutputTokens != 12 || entry.UsageScope != "task" {
+	// prompt_tokens 100 includes 80 cache hits, so the fresh input is 20.
+	if entry.Usage == nil || *entry.Usage.InputTokens != 20 || *entry.Usage.OutputTokens != 12 || entry.UsageScope != "task" {
 		t.Fatalf("missing task usage: %+v", entry)
+	}
+	if entry.Usage.CacheReadTokens == nil || *entry.Usage.CacheReadTokens != 80 {
+		t.Fatalf("task summary lost cache hits: %+v", entry.Usage)
 	}
 	if len(e.statsBuf) != 0 {
 		t.Fatal("task summary double-counted model stats")

@@ -67,11 +67,15 @@
                     : isDict(u.prompt_tokens_details) && u.prompt_tokens_details.cached_tokens != null ? u.prompt_tokens_details.cached_tokens
                     : 0;
         if (input == null && output == null) return null;
-        // Responses input_tokens includes cache reads; convert only this
-        // distinct nested shape to the Anthropic-style fresh-input count
-        // used by Logs and Dashboard. Leave malformed counts untouched.
-        const responsesCache = isDict(u.input_tokens_details) && u.input_tokens_details.cached_tokens != null;
-        const freshInput = responsesCache && input != null && cached >= 0 && cached <= input
+        // Anthropic reports input_tokens as the fresh portion already, with
+        // the hit count beside it. The other formats report a prompt total
+        // with the cached count as a subset, so subtract it to reach the same
+        // convention used by Logs and Dashboard. Leave malformed counts
+        // untouched. `cache_read_input_tokens` present means Anthropic-shaped
+        // (some vendors emit the OpenAI aliases alongside it for the same
+        // hits), so no subtraction applies there.
+        const promptTotalShape = u.cache_read_input_tokens == null && cached > 0;
+        const freshInput = promptTotalShape && input != null && cached <= input
             ? input - cached : input;
         const out = { input_tokens: freshInput || 0, output_tokens: output || 0 };
         // Preserve whether the provider reported a cache count at all:
@@ -81,6 +85,10 @@
             (isDict(u.input_tokens_details) && u.input_tokens_details.cached_tokens != null) ||
             (isDict(u.prompt_tokens_details) && u.prompt_tokens_details.cached_tokens != null);
         if (hasCacheCount) out.cache_read_input_tokens = cached;
+        // Cache writes are part of the prompt too, and the hit-rate
+        // denominator counts them. Carrying the field keeps the inspector's
+        // rate identical to the Logs tab's for the same request.
+        if (u.cache_creation_input_tokens != null) out.cache_creation_input_tokens = u.cache_creation_input_tokens;
         // Preserve sparse input/output fields for partial streaming updates.
         if (freshInput != null) out.input_tokens = freshInput;
         if (output != null) out.output_tokens = output;
@@ -94,35 +102,26 @@
     // helper from the Logs tab keeps both surfaces in lockstep with
     // the same definition.
     //
-    // Two denominators are possible:
-    //   - OpenAI-style: prompt_tokens already counts cached tokens, so
-    //     the denominator is just input_tokens. Signalled by the
-    //     presence of `cached_tokens` (the OpenAI canonical field name)
-    //     alongside `input_tokens`.
-    //   - Anthropic-style: input_tokens is the *fresh* portion only,
-    //     so the denominator is input_tokens + cache_read_input_tokens
-    //     (+ cache_creation_input_tokens when present).
+    // There is one denominator: input_tokens + cache_read_input_tokens
+    // (+ cache_creation_input_tokens when present). normalizeUsage and the
+    // Go scraper both reduce input_tokens to the *fresh* portion, so the
+    // same formula is correct for every wire format.
+    //
+    // cache_read_input_tokens and cached_tokens are two spellings of one
+    // hit count. An Anthropic-shaped gateway run by another vendor (Qwen's
+    // /v1/messages, for one) emits both for the same hits; treating them as
+    // separate amounts inflates the rate past 100%.
     //
     // Returns null when no cache field is present so the caller can
     // show "cache N/A" instead of a misleading "cache 0%".
     function cacheRateFromUsage(u) {
         if (!isDict(u)) return null;
+        const hasCount = u.cache_read_input_tokens != null || u.cached_tokens != null;
+        if (!hasCount) return null;
         const input = u.input_tokens || 0;
-        const cached = u.cache_read_input_tokens || 0;
-        const openAI = (u.cached_tokens || 0); // presence ⇒ OpenAI shape
+        const cached = u.cache_read_input_tokens != null ? u.cache_read_input_tokens
+                     : u.cached_tokens;
         const creation = u.cache_creation_input_tokens || 0;
-        if (openAI && input > 0) {
-            // OpenAI / Gemini prompt_tokens includes cached tokens.
-            if (openAI <= 0) return null;
-            return openAI / input;
-        }
-        if (cached <= 0 && openAI <= 0) {
-            // An explicitly reported zero is a real cold miss, not absent
-            // usage. Only show N/A when the provider sent no cache count.
-            if (u.cache_read_input_tokens == null && u.cached_tokens == null) return null;
-            const total = input + creation;
-            return total > 0 ? 0 : null;
-        }
         const denom = input + cached + creation;
         if (denom <= 0) return null;
         return cached / denom;

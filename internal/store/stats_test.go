@@ -105,6 +105,33 @@ func TestTotalStats_CacheHitRate(t *testing.T) {
 	}
 }
 
+// TestTotalStats_CacheWritesCountInDenominator keeps the dashboard total in
+// step with the Logs tab: tokens written to the cache were processed, not
+// served from it, so they belong in the denominator.
+func TestTotalStats_CacheWritesCountInDenominator(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "qwen", "qwen4-max",
+		7, 138, 833, 17016); err != nil {
+		t.Fatalf("record stats: %v", err)
+	}
+	from, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T00:00:00Z")
+	to, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T23:59:59Z")
+	_, _, _, rate, err := s.TotalStats(StatsQuery{From: from, To: to})
+	if err != nil {
+		t.Fatalf("total stats: %v", err)
+	}
+	if rate == nil {
+		t.Fatal("expected non-nil cache hit rate")
+	}
+	want := 17016.0 / (7.0 + 833.0 + 17016.0)
+	if math.Abs(*rate-want) > 1e-9 {
+		t.Errorf("cache hit rate: got %f, want %f", *rate, want)
+	}
+	if *rate > 1 {
+		t.Errorf("cache hit rate above 100%%: %f", *rate)
+	}
+}
+
 func TestTotalStats_NoCacheData(t *testing.T) {
 	s := newTestStore(t)
 

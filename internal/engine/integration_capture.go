@@ -37,7 +37,12 @@ func accumulateManagedUsage(entry *RequestLogEntry, usage *UsageBlock) {
 	add(&entry.Usage.OutputTokens, usage.OutputTokens)
 	add(&entry.Usage.CacheCreationTokens, usage.CacheCreationTokens)
 	add(&entry.Usage.CacheReadTokens, usage.CacheReadTokens)
-	add(&entry.Usage.CachedTokens, usage.CachedTokens)
+	// The legacy alias is folded into the canonical field rather than summed
+	// alongside it: one generation reporting both spellings describes one set
+	// of cache hits.
+	if usage.CacheReadTokens == nil {
+		add(&entry.Usage.CacheReadTokens, usage.CachedTokens)
+	}
 }
 
 func (c *integrationCapture) projection(kind string, generation int, stored []byte, replayed bool) {
