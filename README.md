@@ -68,6 +68,7 @@ Tresor is a single binary with two modes:
 - 🔍 **Traffic Inspection** (off by default) — Inspect raw incoming requests and raw provider responses, by clicking the log entries. Curious about what your LLM Apps are actually sending to LLMs? Then this is for you! Works similar to [claude-tap](https://github.com/liaohch3/claude-tap).
 - 🔄 **Retry** (off by default) — Automatically retry provider requests that return HTTP 200 but produce no content (e.g., thinking-only responses, empty completions). Up to 3 retries with exponential backoff.
 - 🌐 **Embedded Web UI** — Manage everything from a browser dashboard. No separate frontend deployment.
+- 📱 **Native Desktop & Mobile App** — Prefer a native UI? [TresorOne](https://github.com/Ladbaby/TresorOne) is a Flutter client for Windows, macOS, Linux, iOS, and Android that drives the same admin API.
 - 🔌 **Extensible Plugin Pipeline** — Write your own plugins to modify requests, responses, headers, and streaming events. Hot-reload plugin without restarting Tresor. Explore [Ladbaby/Tresor-plugins](https://github.com/Ladbaby/Tresor-plugins) for examples and inspiration.
 - 🔑 **Proxy Authentication** — Require clients to authenticate via `Authorization: Bearer` or `x-api-key` headers (supports Anthropic-format clients like Claude Office plugin).
 - 📝 **Single Config File** — All settings in one portable YAML file. Changes via the web UI write back automatically.
@@ -176,6 +177,7 @@ Full documentation is available at **[ladbaby.github.io/Tresor-docs/](https://la
 - [📦 Installation & Quick Start](https://ladbaby.github.io/Tresor-docs/docs/user/getting-started/installation) — install from release or source, configure, run
 - [⚙️ Configuration Basics](https://ladbaby.github.io/Tresor-docs/docs/user/getting-started/configuration) — YAML config file reference
 - [🖥️ Web UI Guide](https://ladbaby.github.io/Tresor-docs/docs/user/web-ui) — manage everything from the browser
+- [📱 Native App](https://github.com/Ladbaby/TresorOne) — native client for desktop and mobile ([docs](https://ladbaby.github.io/TresorOne-docs/))
 - [💻 CLI Reference](https://ladbaby.github.io/Tresor-docs/docs/user/cli-reference) — all command-line commands
 
 ### 🤖 LLM Apps
