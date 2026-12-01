@@ -11,7 +11,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.26-violet)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-![](images/screenshot.png)
+![](images/architecture.svg)
 
 </div>
 
@@ -39,17 +39,6 @@ Imagine you have agents on three machines, all calling OpenAI. You want to switc
 ![](images/comparison.svg)
 
 ⚠ DISCLAIMER: Tresor is intended for personal use rather than LLM transit stations, so it only have one administrative account. We are not planning to support commercial-purpose multi-user login.
-
-## ⚡ What Tresor Does
-
-Tresor is a single binary with two modes:
-
-| Mode | What It Does |
-|------|-------------|
-| **Daemon** | 🖥️ Long-running HTTP gateway + admin REST API + embedded web UI |
-| **CLI** | 💻 Command-line client for managing the daemon |
-
-![](images/architecture.svg)
 
 ### Key Capabilities
 
@@ -160,25 +149,7 @@ See the [Installation](https://ladbaby.github.io/Tresor-docs/docs/user/getting-s
 
 ## 📚 Documentation
 
-Full documentation is available at **[ladbaby.github.io/Tresor-docs/](https://ladbaby.github.io/Tresor-docs/)**:
-
-### 👤 For Users
-- [🏠 Introduction](https://ladbaby.github.io/Tresor-docs/docs/user/getting-started/intro) — overview and architecture
-- [📦 Installation & Quick Start](https://ladbaby.github.io/Tresor-docs/docs/user/getting-started/installation) — install from release or source, configure, run
-- [⚙️ Configuration Basics](https://ladbaby.github.io/Tresor-docs/docs/user/getting-started/configuration) — YAML config file reference
-- [🖥️ Web UI Guide](https://ladbaby.github.io/Tresor-docs/docs/user/web-ui) — manage everything from the browser
-- [📱 Native App](https://github.com/Ladbaby/TresorOne) — native client for desktop and mobile ([docs](https://ladbaby.github.io/TresorOne-docs/))
-- [💻 CLI Reference](https://ladbaby.github.io/Tresor-docs/docs/user/cli-reference) — all command-line commands
-
-### 🤖 LLM Apps
-- [Claude Code](https://ladbaby.github.io/Tresor-docs/docs/user/llm-apps/claude-code) — point Anthropic's CLI agent at Tresor and hot-switch backends
-
-### 🛠️ For Developers
-- [🏗️ Architecture](https://ladbaby.github.io/Tresor-docs/docs/dev/architecture) — codebase structure, request flow, data layer
-- [🔌 Plugin System](https://ladbaby.github.io/Tresor-docs/docs/dev/plugin-system) — building custom transformers
-- [🧪 Testing](https://ladbaby.github.io/Tresor-docs/docs/dev/testing) — test strategy and coverage
-- [🤝 Contributing](https://ladbaby.github.io/Tresor-docs/docs/dev/contributing) — how to contribute to Tresor
-
+Full documentation is available at **[ladbaby.github.io/Tresor-docs/](https://ladbaby.github.io/Tresor-docs/)**
 
 ## 📜 Acknowledgement
 
