@@ -36,7 +36,7 @@
 
 Imagine you have agents on three machines, all calling OpenAI. You want to switch them to Anthropic.
 
-![](images/comparison.png)
+![](images/comparison.svg)
 
 ⚠ DISCLAIMER: Tresor is intended for personal use rather than LLM transit stations, so it only have one administrative account. We are not planning to support commercial-purpose multi-user login.
 
@@ -49,17 +49,7 @@ Tresor is a single binary with two modes:
 | **Daemon** | 🖥️ Long-running HTTP gateway + admin REST API + embedded web UI |
 | **CLI** | 💻 Command-line client for managing the daemon |
 
-```
-┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│   Your App   │────>│    Tresor    │────>│  LLM Provider│
-│              │     │    (gateway) │     │  (OpenAI,    │
-│              │<────│              │<────│  Anthropic..)│
-└──────────────┘     └──────────────┘     └──────────────┘
-                         │
-                         ├── Admin REST API
-                         ├── Embedded Web UI
-                         └── CLI Commands
-```
+![](images/architecture.svg)
 
 ### Key Capabilities
 
