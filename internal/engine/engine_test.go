@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"tresor/internal/config"
 	"tresor/internal/store"
@@ -1969,6 +1970,252 @@ func TestEngine_HandleProxy_GeminiModelsListing_PageSize(t *testing.T) {
 	}
 	if len(payload.Models) != 2 {
 		t.Errorf("expected 2 models with pageSize=2, got %d", len(payload.Models))
+	}
+}
+
+// TestEngine_HandleProxy_OpenAIModelListing_HasNoNameField is a regression test
+// for the OpenAI-compatible model listing advertising a `name` per entry. That
+// field is not part of OpenAI's schema; OpenAI-compatible clients that also
+// speak OpenRouter read `name` as a display name, so our provider name rendered
+// once per model in their pickers. Provider attribution stays in `meta`.
+func TestEngine_HandleProxy_OpenAIModelListing_HasNoNameField(t *testing.T) {
+	s := newTestStore(t)
+	addDownstream(t, s, "ds-openai", "OpenAI Provider", "http://example.invalid", "key", "openai")
+	addOutputModelIDs(t, s, "ds-openai", "gpt-4o")
+
+	eng := New(s)
+	eng.SetRegistry(&mockRegistryImpl{})
+
+	w := httptest.NewRecorder()
+	eng.HandleProxy(w, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(w.Result().Body).Decode(&payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(payload.Data) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(payload.Data))
+	}
+	entry := payload.Data[0]
+	if _, ok := entry["name"]; ok {
+		t.Errorf("OpenAI listing must not carry a per-model `name`: %v", entry)
+	}
+	if _, ok := entry["description"]; ok {
+		t.Errorf("OpenAI listing must not carry a per-model `description`: %v", entry)
+	}
+	meta, _ := entry["meta"].(map[string]any)
+	if meta == nil {
+		t.Fatalf("expected meta attribution, got %v", entry)
+	}
+	if meta["provider"] != "OpenAI Provider" {
+		t.Errorf("meta.provider = %v, want the provider name in meta", meta["provider"])
+	}
+	if meta["source"] != "downstream" {
+		t.Errorf("meta.source = %v, want downstream", meta["source"])
+	}
+}
+
+// TestEngine_HandleProxy_AnthropicModelListing covers the Anthropic Messages
+// API model listing. Anthropic clients hit the same /v1/models URL as OpenAI
+// clients, so the shape is chosen from the mandatory `anthropic-version`
+// header. Before this, Anthropic-configured clients (e.g. Chatbox's
+// "Claude API Compatible" provider) received the OpenAI shape, filtered on
+// `data[].type == "model"`, and saw an empty list.
+func TestEngine_HandleProxy_AnthropicModelListing(t *testing.T) {
+	s := newTestStore(t)
+	addDownstream(t, s, "ds-a", "Provider A", "http://example.invalid", "key", "openai")
+	addOutputModelIDs(t, s, "ds-a", "gpt-4o", "claude-haiku-4-5")
+	addDownstream(t, s, "ds-off", "Disabled", "http://example.invalid", "key", "openai")
+	addOutputModelIDs(t, s, "ds-off", "hidden-model")
+	off, err := s.GetDownstream("ds-off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	off.IsEnabled = false
+	if err := s.UpdateDownstream(off); err != nil {
+		t.Fatal(err)
+	}
+	addAlias(t, s, "my-alias", "ds-a", "gpt-4o", true)
+
+	eng := New(s)
+	eng.SetRegistry(&mockRegistryImpl{})
+
+	newReq := func(query string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models"+query, nil)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("x-api-key", "client-key")
+		return req
+	}
+
+	type anthropicEntry struct {
+		Type        string `json:"type"`
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+		CreatedAt   string `json:"created_at"`
+	}
+	type anthropicPage struct {
+		Data    []anthropicEntry `json:"data"`
+		HasMore bool             `json:"has_more"`
+		FirstID *string          `json:"first_id"`
+		LastID  *string          `json:"last_id"`
+	}
+
+	w := httptest.NewRecorder()
+	eng.HandleProxy(w, newReq("?limit=990"))
+	var page anthropicPage
+	if err := json.NewDecoder(w.Result().Body).Decode(&page); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	ids := make(map[string]bool)
+	for _, m := range page.Data {
+		if m.Type != "model" {
+			t.Errorf("entry %q type = %q, want model", m.ID, m.Type)
+		}
+		if m.DisplayName == "" {
+			t.Errorf("entry %q missing display_name", m.ID)
+		}
+		if _, err := time.Parse(time.RFC3339, m.CreatedAt); err != nil {
+			t.Errorf("entry %q created_at %q is not RFC 3339: %v", m.ID, m.CreatedAt, err)
+		}
+		ids[m.ID] = true
+		// Anthropic clients show display_name, so it must not be a provider name
+		// repeated once per model.
+		if m.DisplayName == "Provider A" {
+			t.Errorf("entry %q display_name is the provider name", m.ID)
+		}
+	}
+	for _, want := range []string{"gpt-4o", "claude-haiku-4-5", "my-alias"} {
+		if !ids[want] {
+			t.Errorf("Anthropic listing missing %q", want)
+		}
+	}
+	if ids["hidden-model"] {
+		t.Error("Anthropic listing exposed a disabled provider's model")
+	}
+	if page.HasMore {
+		t.Error("has_more should be false when everything fits in one page")
+	}
+	if page.FirstID == nil || page.LastID == nil {
+		t.Fatal("first_id/last_id should be set for a non-empty page")
+	}
+	if *page.FirstID != page.Data[0].ID || *page.LastID != page.Data[len(page.Data)-1].ID {
+		t.Errorf("cursor mismatch: first_id=%q last_id=%q", *page.FirstID, *page.LastID)
+	}
+
+	// Pagination: page 1 of 2 entries, then follow the after_id cursor.
+	w = httptest.NewRecorder()
+	eng.HandleProxy(w, newReq("?limit=2"))
+	var first anthropicPage
+	if err := json.NewDecoder(w.Result().Body).Decode(&first); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if len(first.Data) != 2 || !first.HasMore {
+		t.Fatalf("page 1 = %d entries, has_more=%v; want 2 and true", len(first.Data), first.HasMore)
+	}
+	w = httptest.NewRecorder()
+	eng.HandleProxy(w, newReq("?limit=2&after_id="+first.Data[len(first.Data)-1].ID))
+	var second anthropicPage
+	if err := json.NewDecoder(w.Result().Body).Decode(&second); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	all := make(map[string]bool)
+	for _, m := range first.Data {
+		all[m.ID] = true
+	}
+	for _, m := range second.Data {
+		if all[m.ID] {
+			t.Errorf("model %q served on both pages", m.ID)
+		}
+		all[m.ID] = true
+	}
+	if len(all) != len(ids) {
+		t.Errorf("paginated walk saw %d models, want %d", len(all), len(ids))
+	}
+}
+
+// TestEngine_HandleProxy_AnthropicModelListing_StaleCursor verifies a cursor
+// for a model that no longer exists resumes at the next ID instead of
+// replaying the first page. Providers' model lists change between pages.
+func TestEngine_HandleProxy_AnthropicModelListing_StaleCursor(t *testing.T) {
+	s := newTestStore(t)
+	addDownstream(t, s, "ds", "Prov", "http://example.invalid", "key", "openai")
+	addOutputModelIDs(t, s, "ds", "aaa", "ccc")
+	eng := New(s)
+	eng.SetRegistry(&mockRegistryImpl{})
+
+	get := func(cursor string) []string {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models?after_id="+cursor, nil)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		w := httptest.NewRecorder()
+		eng.HandleProxy(w, req)
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(w.Result().Body).Decode(&page); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		ids := make([]string, 0, len(page.Data))
+		for _, m := range page.Data {
+			ids = append(ids, m.ID)
+		}
+		return ids
+	}
+
+	// "bbb" was deleted between pages; resume after it, i.e. at "ccc".
+	if got := get("bbb"); len(got) != 1 || got[0] != "ccc" {
+		t.Errorf("stale cursor bbb resumed at %v, want [ccc]", got)
+	}
+	// A cursor sorting past everything yields an empty final page.
+	if got := get("zzz"); len(got) != 0 {
+		t.Errorf("cursor past the end returned %v, want empty", got)
+	}
+}
+
+// TestEngine_HandleProxy_ModelListingShapeByClientHeader pins the rule that the
+// listing shape follows the Anthropic marker header, not the URL path, and that
+// OpenAI callers keep the OpenAI shape.
+func TestEngine_HandleProxy_ModelListingShapeByClientHeader(t *testing.T) {
+	s := newTestStore(t)
+	addDownstream(t, s, "ds", "Prov", "http://example.invalid", "key", "openai")
+	addOutputModelIDs(t, s, "ds", "gpt-4o")
+	eng := New(s)
+	eng.SetRegistry(&mockRegistryImpl{})
+
+	for _, path := range []string{"/v1/models", "/models"} {
+		w := httptest.NewRecorder()
+		eng.HandleProxy(w, httptest.NewRequest(http.MethodGet, path, nil))
+		var openAI struct {
+			Object string           `json:"object"`
+			Data   []map[string]any `json:"data"`
+		}
+		if err := json.NewDecoder(w.Result().Body).Decode(&openAI); err != nil {
+			t.Fatalf("%s decode: %v", path, err)
+		}
+		if openAI.Object != "list" || len(openAI.Data) != 1 {
+			t.Errorf("%s without anthropic-version should be OpenAI shape, got %+v", path, openAI)
+		}
+		if _, isAnthropic := openAI.Data[0]["display_name"]; isAnthropic {
+			t.Errorf("%s without anthropic-version leaked Anthropic fields", path)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		w = httptest.NewRecorder()
+		eng.HandleProxy(w, req)
+		var anthropic struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.NewDecoder(w.Result().Body).Decode(&anthropic); err != nil {
+			t.Fatalf("%s anthropic decode: %v", path, err)
+		}
+		if _, ok := anthropic.Data[0]["display_name"]; !ok {
+			t.Errorf("%s with anthropic-version should be Anthropic shape, got %+v", path, anthropic.Data[0])
+		}
 	}
 }
 

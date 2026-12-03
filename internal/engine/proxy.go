@@ -87,7 +87,7 @@ func (e *Engine) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Path == "/v1/models" || r.URL.Path == "/models" {
-		e.handleModels(cw)
+		e.handleModels(r, cw)
 		entry.Status = cw.status
 		entry.Duration = DurationMs(time.Since(start))
 		e.logger.Record(entry)
