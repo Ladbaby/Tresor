@@ -1135,10 +1135,71 @@ func (s *Store) listColumns(table string) []string {
 	return cols
 }
 
+// assignYAMLDownstreamIDs gives every YAML downstream a stable identifier.
+//
+// An entry with no id used to reach the upsert with "", so every such entry
+// collided on the same row: only the last one survived, and which one that was
+// depended on file order. Silence made it look like the earlier providers had
+// simply not been configured.
+//
+// The id is derived from the name rather than generated, because a random id
+// would make the upsert insert a fresh row on every restart instead of updating
+// the existing one. Deriving keeps a name-keyed config stable across runs, which
+// is what someone writing a config without ids expects.
+//
+// An explicit duplicate is refused: two entries sharing an id would overwrite
+// each other on every startup, so the config could never mean what it says.
+func assignYAMLDownstreamIDs(downstreams []config.DownstreamCfg) error {
+	seen := make(map[string]string, len(downstreams))
+	for i := range downstreams {
+		d := &downstreams[i]
+		where := fmt.Sprintf("downstreams[%d]", i)
+		if strings.TrimSpace(d.ID) == "" {
+			if strings.TrimSpace(d.Name) == "" {
+				return fmt.Errorf("%s has no id and no name to derive one from", where)
+			}
+			d.ID = downstreamIDFromName(d.Name)
+			if d.ID == "" {
+				return fmt.Errorf("%s name %q has no characters usable in an id; set id explicitly",
+					where, d.Name)
+			}
+		}
+		if first, ok := seen[d.ID]; ok {
+			return fmt.Errorf("downstreams %s and %s both use id %q; an id must be unique or both entries overwrite each other",
+				first, where, d.ID)
+		}
+		seen[d.ID] = where
+	}
+	return nil
+}
+
+// downstreamIDFromName spells a name as an id: lowercase letters, digits and
+// hyphens, which is the shape every id already in a config has.
+func downstreamIDFromName(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			dash = false
+		case r == '_' || r == '-' || r == ' ' || r == '.' || r == '/':
+			if b.Len() > 0 && !dash {
+				b.WriteByte('-')
+				dash = true
+			}
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
 // upsertDownstreams creates or updates downstreams from YAML config.
 func (s *Store) upsertDownstreams(downstreams []config.DownstreamCfg) error {
 	if len(downstreams) == 0 {
 		return nil
+	}
+	if err := assignYAMLDownstreamIDs(downstreams); err != nil {
+		return err
 	}
 
 	tx, err := s.db.Begin()
