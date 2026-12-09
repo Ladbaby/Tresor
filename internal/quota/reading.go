@@ -200,11 +200,21 @@ func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, b
 		}
 	}
 
-	// The share spent, 0 to 1. A percentage window says it directly; an amount
+	// The share spent, 0 to 1. A share-marked window says it directly; an amount
 	// window derives it from its limit.
 	var meter *float64
 	var usedPercent *float64
 	switch {
+	case usedKind == config.QuotaFraction:
+		// A 0-1 ratio is the same share as points, stated a hundred times smaller.
+		// Converting here is what keeps a ratio from being read as points and
+		// under-reporting the window by exactly that factor.
+		pct := clampPercent(reading * 100)
+		if cfg.Invert {
+			pct = 100 - pct
+		}
+		m := pct / 100
+		meter, usedPercent = &m, &pct
 	case usedKind == config.QuotaPercent:
 		pct := clampPercent(reading)
 		if cfg.Invert {
@@ -225,7 +235,7 @@ func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, b
 
 	// An amount window with no limit is a bare count ("12 requests"): nothing to
 	// take a share of.
-	if out.Used == nil && usedKind != config.QuotaPercent {
+	if out.Used == nil && usedKind != config.QuotaPercent && usedKind != config.QuotaFraction {
 		count := reading
 		out.Used = &count
 	}

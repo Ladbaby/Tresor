@@ -200,6 +200,14 @@ const (
 	// QuotaPercent is a share in percentage points, 0-100, marked with a
 	// trailing "%". Note this is points, not a 0-1 fraction.
 	QuotaPercent
+	// QuotaFraction is a share as a 0-1 ratio, marked with a trailing "%%", which
+	// is how a vendor states it when it names the field a "ratio" (Kimi's
+	// "used_ratio": 0.4372). It is rendered as the percentage points it denotes,
+	// so a declaration cannot silently read a ratio as points and under-report a
+	// window by a factor of a hundred. Distinct from "%" rather than inferred from
+	// the value, because a reading that sometimes means points and sometimes a
+	// ratio cannot be checked and would flicker between the two.
+	QuotaFraction
 )
 
 // ParsedQuotaPath is a QuotaPath split into the marker it carries and the route
@@ -247,7 +255,14 @@ func ParseQuotaPath(src string) (ParsedQuotaPath, error) {
 	if strings.HasPrefix(rest, "$") {
 		kind, rest = QuotaCurrency, rest[1:]
 	}
-	if strings.HasSuffix(rest, "%") {
+	// "%%" is checked before "%": it is the fraction marker, and testing the
+	// single "%" first would strip one and leave a stray marker behind.
+	if strings.HasSuffix(rest, "%%") {
+		if kind == QuotaCurrency {
+			return ParsedQuotaPath{}, fmt.Errorf("path %q carries both a currency and a percentage marker", src)
+		}
+		kind, rest = QuotaFraction, rest[:len(rest)-2]
+	} else if strings.HasSuffix(rest, "%") {
 		if kind == QuotaCurrency {
 			return ParsedQuotaPath{}, fmt.Errorf("path %q carries both a currency and a percentage marker", src)
 		}
@@ -262,7 +277,7 @@ func ParseQuotaPath(src string) (ParsedQuotaPath, error) {
 			return ParsedQuotaPath{}, fmt.Errorf("path %q carries both a currency and a percentage marker", src)
 		}
 		return ParsedQuotaPath{}, fmt.Errorf(
-			"path %q may carry only one marker, at the start ($, money) or the end (%%, percentage)", src)
+			"path %q may carry only one marker: $ at the start (money), or %% at the end (percentage points) or %%%% (a 0-1 ratio)", src)
 	}
 
 	// Split before judging characters: a bracket selector legitimately holds "=",
@@ -527,7 +542,7 @@ func (w *QuotaWindowCfg) Validate(field string) error {
 			return err
 		}
 		// A share of a share is not a thing anyone means.
-		if w.Limit.Kind() == QuotaPercent {
+		if k := w.Limit.Kind(); k == QuotaPercent || k == QuotaFraction {
 			return fmt.Errorf("%s.limit: must not be a percentage", field)
 		}
 	}
@@ -539,7 +554,7 @@ func (w *QuotaWindowCfg) Validate(field string) error {
 	// Inverting a bare number has no defined meaning: there is nothing to
 	// subtract it from. A percentage inverts against 100, an amount against its
 	// limit.
-	if w.Invert && w.Used.Kind() != QuotaPercent && w.Limit.IsZero() {
+	if k := w.Used.Kind(); w.Invert && k != QuotaPercent && k != QuotaFraction && w.Limit.IsZero() {
 		return fmt.Errorf("%s.invert: needs a percentage (%%) or a limit to invert against", field)
 	}
 	return nil
