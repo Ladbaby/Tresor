@@ -122,6 +122,18 @@ type Region struct {
 	// would either inherit a wrong list or force a stub id into the recipe. An
 	// empty list after resolution means unknown, which is what Fetch Models is for.
 	UnknownModels bool `json:"unknown_models,omitempty"`
+	// Quota replaces the provider's allowance declaration for this region.
+	//
+	// A root-relative URL resolves against the region's origin, so the common case
+	// needs nothing here: the host differs and the path does not, and one
+	// declaration already follows whichever region was installed. This field is for
+	// the case that cannot express — a region whose endpoint differs by path, or
+	// one that has no allowance to read at all.
+	//
+	// An explicit empty block ({} or null) means "this region has none", which is
+	// how a pay-as-you-go region drops a plan-only declaration. Omitting the field
+	// inherits the provider's.
+	Quota *config.QuotaCfg `json:"quota,omitempty"`
 }
 
 // DisplayName is the region's label for a user: its name, or its id when it has
@@ -131,6 +143,23 @@ func (r Region) DisplayName() string {
 		return r.Name
 	}
 	return r.ID
+}
+
+// regionQuota picks the allowance declaration a region is installed with.
+//
+// A region that declares no block inherits the provider's. A region that declares
+// one replaces it outright rather than merging: a declaration is a set of paths
+// into one reply, so half of one endpoint's paths beside half of another's would
+// evaluate against a shape neither vendor sends. An empty block means "this region
+// has none", which is how a pay-as-you-go region drops a plan-only declaration.
+func regionQuota(provider, region *config.QuotaCfg) *config.QuotaCfg {
+	if region == nil {
+		return provider
+	}
+	if region.IsEmpty() {
+		return nil
+	}
+	return region
 }
 
 // resolved returns the provider as it is at region r: every field the region
@@ -145,9 +174,9 @@ func (p *ProviderSpec) resolved(r Region) ProviderSpec {
 		Models:      append([]string{}, p.Models...),
 		// A quota declaration is inherited unchanged, because the endpoint it
 		// names is usually root-relative and therefore already follows the
-		// region. A vendor whose regions genuinely differ here can still write an
-		// absolute URL.
-		Quota: p.Quota,
+		// region's host. A region that has to differ — by path, or by having no
+		// allowance to read — states its own block and replaces this one entirely.
+		Quota: regionQuota(p.Quota, r.Quota),
 		// A region's console wins over the provider's, because the dashboard that
 		// manages a key is the one belonging to the platform the key was issued on.
 		Console: cmp.Or(r.Console, p.Console),
@@ -459,6 +488,18 @@ func (p *ProviderSpec) validateRegions() error {
 			u, err := url.Parse(c)
 			if err != nil || u.Scheme != "https" || u.Host == "" {
 				return fmt.Errorf("regions[%d].console must be an https URL, got %q", i, c)
+			}
+		}
+		// A region's allowance declaration is held to the provider's bar, so a
+		// region cannot install a malformed path the provider-level check would have
+		// caught. An empty block is meaningful here ("this region has none"), so it
+		// is normalized away rather than reported.
+		if r.Quota != nil {
+			if err := r.Quota.Validate(fmt.Sprintf("regions[%d].quota", i)); err != nil {
+				return err
+			}
+			if r.Quota.IsEmpty() {
+				p.Regions[i].Quota = nil
 			}
 		}
 	}
