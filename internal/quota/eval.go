@@ -44,10 +44,17 @@ const (
 // Eval walks a parsed path through a decoded JSON reply.
 //
 // A pure-digit segment indexes a list when it meets one and is a key otherwise,
-// so the same path shape works for os and os_release style replies.
+// so the same path shape works for os and os_release style replies. A bracket
+// segment selects: where it meets a list it takes the first entry whose named
+// field holds the token, which is how a reply that orders its buckets arbitrarily
+// ("limits[]", "model_remains[]") is read without depending on that order.
 func Eval(path config.ParsedQuotaPath, root any) (any, EvalState) {
 	cur := root
-	for _, seg := range path.Segments {
+	for i, seg := range path.Segments {
+		var sel *config.QuotaSelect
+		if i < len(path.Selects) {
+			sel = path.Selects[i]
+		}
 		switch node := cur.(type) {
 		case map[string]any:
 			v, ok := node[seg]
@@ -65,11 +72,138 @@ func Eval(path config.ParsedQuotaPath, root any) (any, EvalState) {
 			// A scalar in the middle of a path: there is nothing further to walk.
 			return nil, Absent
 		}
+		// The selector filters whatever this segment reached. It only ever applies
+		// to a list: met with an object or a scalar it has nothing to choose from,
+		// and reading it as a key would make one segment mean two things depending
+		// on the reply — exactly the ambiguity a closed grammar exists to avoid.
+		if sel != nil {
+			list, ok := cur.([]any)
+			if !ok {
+				return nil, Absent
+			}
+			entry, ok := selectEntry(list, *sel)
+			if !ok {
+				return nil, Absent
+			}
+			cur = entry
+		}
 	}
 	if cur == nil {
 		return nil, Null
 	}
 	return cur, Present
+}
+
+// selectEntry returns the first entry of a list whose sel.Field matches sel.Token.
+//
+// An entry that lacks the field, or whose value is a container, is skipped and the
+// scan continues: a list of mixed buckets is normal, and the first entry carrying
+// the field is the one the declaration asked for. No match at all is Absent, never
+// an error.
+func selectEntry(list []any, sel config.QuotaSelect) (any, bool) {
+	for _, entry := range list {
+		obj, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		v, ok := obj[sel.Field]
+		if !ok || v == nil {
+			continue
+		}
+		if selectorMatches(v, sel.Token) {
+			return entry, true
+		}
+	}
+	return nil, false
+}
+
+// selectorMatches compares a reply value against the token written in the path.
+//
+// Both sides are compared as numbers when both read as numbers, and as trimmed
+// strings otherwise. That covers "unit=3" against a JSON number and
+// "model_name=general" against a JSON string with one rule, and tolerates a vendor
+// that quotes a number ("unit":"3") — the same tolerance Number already shows
+// amounts.
+func selectorMatches(v any, token string) bool {
+	if num, ok := Number(v); ok {
+		if want, ok := Number(token); ok {
+			return num == want
+		}
+		return false
+	}
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(s) == strings.TrimSpace(token)
+}
+
+// EvalNumber reads a declaration's value as a number, applying the arithmetic an
+// expression declares.
+//
+// The state rules are the ones Eval already keeps, extended to combined values:
+// an operand that is not there makes the whole result Absent (a subtraction of an
+// unknown is unknown), and a null operand is never read as zero — "not reported"
+// and "explicitly zero" are different answers, and silently conflating them would
+// report a balance the vendor never stated.
+func EvalNumber(path config.ParsedQuotaPath, expr config.QuotaPath, root any) (float64, EvalState) {
+	if expr.Op == "" {
+		v, state := Eval(path, root)
+		if state != Present {
+			return 0, state
+		}
+		n, ok := Number(v)
+		if !ok {
+			return 0, Absent
+		}
+		return n, Present
+	}
+
+	var (
+		total   float64
+		present bool
+		sawNull bool
+	)
+	for i, operand := range expr.Paths {
+		parsed, err := config.ParseQuotaPath(operand)
+		if err != nil {
+			return 0, Absent
+		}
+		v, state := Eval(parsed, root)
+		switch state {
+		case Absent:
+			return 0, Absent
+		case Null:
+			sawNull = true
+			continue
+		}
+		n, ok := Number(v)
+		if !ok {
+			// A present but non-numeric operand is not a term; adding it as zero
+			// would invent a figure.
+			return 0, Absent
+		}
+		switch expr.Op {
+		case config.QuotaOpMinus:
+			if i == 0 {
+				total = n
+			} else {
+				total -= n
+			}
+		case config.QuotaOpSum:
+			total += math.Max(0, n)
+		default:
+			return 0, Absent
+		}
+		present = true
+	}
+	if present {
+		return total, Present
+	}
+	if sawNull {
+		return 0, Null
+	}
+	return 0, Absent
 }
 
 // listIndex reads a list index from a path segment, reporting whether it names a

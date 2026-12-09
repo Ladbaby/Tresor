@@ -80,38 +80,39 @@ func Build(cfg *config.QuotaCfg, body []byte, now time.Time) (Reading, bool) {
 // buildBalance reads the declaration's balance, or nil when the reply does not
 // carry one.
 func buildBalance(cfg *config.QuotaCfg, root any, body []byte) *Balance {
-	if cfg.Balance == "" {
+	if cfg.Balance.IsZero() {
 		return nil
 	}
-	parsed, err := config.ParseQuotaPath(string(cfg.Balance))
-	if err != nil {
-		return nil
-	}
-	v, state := Eval(parsed, root)
-	if state != Present {
+	parsed, err := config.ParseQuotaPath(cfg.Balance.Text)
+	if err != nil && !cfg.Balance.IsExpr() {
 		return nil
 	}
 	// A vendor that reports its balance as prose is shown as prose: there is no
-	// number to divide or sign.
-	if s, ok := Text(v); ok && parsed.Kind == config.QuotaPlain {
-		if _, isNumber := Number(v); !isNumber {
-			return &Balance{Text: s}
+	// number to divide or sign. Only a plain path can be prose — an expression has
+	// already decided it is arithmetic.
+	if v, state := Eval(parsed, root); !cfg.Balance.IsExpr() && state == Present {
+		if s, ok := Text(v); ok && parsed.Kind == config.QuotaPlain {
+			if _, isNumber := Number(v); !isNumber {
+				return &Balance{Text: s}
+			}
 		}
 	}
-	n, ok := Number(v)
-	if !ok {
+	n, state := EvalNumber(parsed, cfg.Balance, root)
+	if state != Present {
 		return nil
 	}
 	if cfg.Scale > 0 {
 		n /= cfg.Scale
 	}
 	currency := strings.ToUpper(strings.TrimSpace(cfg.Currency))
-	if currency == "" {
+	// An expression has no single reply field to read a currency beside, so its
+	// declaration must state one; siblingCurrency is only meaningful for a path.
+	if currency == "" && !cfg.Balance.IsExpr() {
 		// A declaration may leave the currency out — most vendors state it in the
 		// reply anyway, beside the amount or once at the root. Reading it here
 		// means a recipe does not have to guess, and a vendor that varies by
 		// account (CNY for one user, USD for another) still shows the right sign.
-		currency = siblingCurrency(root, string(cfg.Balance))
+		currency = siblingCurrency(root, cfg.Balance.Text)
 	}
 	b := &Balance{Value: n, Currency: currency}
 	sign := currencySigns[b.Currency]
@@ -156,16 +157,24 @@ func buildWindows(cfg *config.QuotaCfg, root any, now time.Time) []Window {
 func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, bool) {
 	out := Window{Name: strings.TrimSpace(cfg.Name), Unit: strings.TrimSpace(cfg.Unit)}
 
-	usedPath, err := config.ParseQuotaPath(string(cfg.Used))
-	if err != nil {
-		return Window{}, false
+	// A combined value is arithmetic, so it carries no marker and reads as a plain
+	// number; a percentage window is by definition the plain string shape.
+	usedPath := config.ParsedQuotaPath{}
+	if !cfg.Used.IsExpr() {
+		p, err := config.ParseQuotaPath(cfg.Used.Text)
+		if err != nil {
+			return Window{}, false
+		}
+		usedPath = p
 	}
-	raw, state := Eval(usedPath, root)
+	// A combined value is arithmetic, so it carries no marker and reads as a plain
+	// number; a percentage window is by definition the plain string shape.
+	usedKind := usedPath.Kind
+	if cfg.Used.IsExpr() {
+		usedKind = config.QuotaPlain
+	}
+	reading, state := EvalNumber(usedPath, cfg.Used, root)
 	if state != Present {
-		return Window{}, false
-	}
-	reading, ok := Number(raw)
-	if !ok {
 		return Window{}, false
 	}
 
@@ -173,17 +182,21 @@ func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, b
 	// one, into a share we can meter.
 	var limit float64
 	haveLimit := false
-	if cfg.Limit != "" {
-		if p, err := config.ParseQuotaPath(string(cfg.Limit)); err == nil {
-			switch v, st := Eval(p, root); st {
-			case Present:
-				if n, ok := Number(v); ok && n > 0 {
-					limit, haveLimit = n, true
-				}
-			case Null:
-				// A null limit is an uncapped allowance: no share to show, but the
-				// count still reads.
+	if !cfg.Limit.IsZero() {
+		limitPath := config.ParsedQuotaPath{}
+		if !cfg.Limit.IsExpr() {
+			if p, err := config.ParseQuotaPath(cfg.Limit.Text); err == nil {
+				limitPath = p
 			}
+		}
+		switch n, st := EvalNumber(limitPath, cfg.Limit, root); st {
+		case Present:
+			if n > 0 {
+				limit, haveLimit = n, true
+			}
+		case Null:
+			// A null limit is an uncapped allowance: no share to show, but the
+			// count still reads.
 		}
 	}
 
@@ -192,7 +205,7 @@ func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, b
 	var meter *float64
 	var usedPercent *float64
 	switch {
-	case usedPath.Kind == config.QuotaPercent:
+	case usedKind == config.QuotaPercent:
 		pct := clampPercent(reading)
 		if cfg.Invert {
 			pct = 100 - pct
@@ -212,13 +225,15 @@ func buildWindow(cfg *config.QuotaWindowCfg, root any, now time.Time) (Window, b
 
 	// An amount window with no limit is a bare count ("12 requests"): nothing to
 	// take a share of.
-	if out.Used == nil && usedPath.Kind != config.QuotaPercent {
+	if out.Used == nil && usedKind != config.QuotaPercent {
 		count := reading
 		out.Used = &count
 	}
 
-	if cfg.ResetsAt != "" {
-		if p, err := config.ParseQuotaPath(string(cfg.ResetsAt)); err == nil {
+	// resets_at stays on Eval: a selector is useful here on its own, and an
+	// instant is not arithmetic.
+	if !cfg.ResetsAt.IsZero() {
+		if p, err := config.ParseQuotaPath(cfg.ResetsAt.Text); err == nil && !cfg.ResetsAt.IsExpr() {
 			if v, st := Eval(p, root); st == Present {
 				if t, ok := Time(v); ok {
 					out.ResetsAt = &t

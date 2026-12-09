@@ -1,10 +1,13 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"tresor/internal/proxy"
 )
@@ -71,12 +74,120 @@ type QuotaWindowCfg struct {
 //	balance_infos.0.total_balance     a bare number, or a string holding one
 //	$data.balance                     money, rendered with its currency sign
 //	current_interval_used_percent%    0-100 percentage points
+//	data.limits[unit=3].percentage%   the entry of limits[] whose unit is 3
 //
-// The grammar is deliberately tiny and closed: no arithmetic, no functions, no
-// wildcards, no filters. A declaration is data that a catalog can serve, so it
-// must not be able to evaluate an expression. Parsing happens at declaration
-// time with ParseQuotaPath and evaluation at fetch time in internal/quota.
-type QuotaPath string
+// The grammar stays small and closed on purpose: no functions, no wildcards, no
+// precedence, no recursion. That keeps the cost O(segments), leaves no parser to
+// get wrong, and — the reason that matters most — keeps it small enough for a
+// second implementation to mirror exactly. The publishing tool validates recipes
+// with its own copy of these rules, and the two have drifted before.
+//
+// Two shapes exist, and only two:
+//
+//   - the string above, whose bracket segment selects one entry of a list by one
+//     of its own fields (see parseQuotaSegment);
+//   - an object {op, paths}, which combines whole paths. It is a separate shape
+//     rather than a string operator because "-" is already a legal character
+//     inside a key ("some-key.field_name"), so an operator spelled into the path
+//     would need a chunk of the key charset to be sacrificed to disambiguate it.
+//
+// Both are checked at declaration time by Validate and evaluated at fetch time in
+// internal/quota. Neither can evaluate an arbitrary expression.
+type QuotaPath struct {
+	// Text is the plain path, set for the string shape.
+	Text string `yaml:"path,omitempty" json:"path,omitempty"`
+	// Op is the arithmetic operation combining Paths: "" (a plain path), "sum" or
+	// "minus".
+	Op string `yaml:"op,omitempty" json:"op,omitempty"`
+	// Paths are the operands of Op, each a plain path with no marker and no
+	// expression of its own.
+	Paths []string `yaml:"paths,omitempty" json:"paths,omitempty"`
+}
+
+// The arithmetic operations a QuotaPath may combine paths with.
+const (
+	// QuotaOpSum adds its operands, flooring each at zero. The flooring matches
+	// what vendors report for a credit pool: a negative component means that part
+	// of the pool is spent, not that the others owe it.
+	QuotaOpSum = "sum"
+	// QuotaOpMinus subtracts every later operand from the first. It does not
+	// floor, so an account in debt reads negative rather than as zero.
+	QuotaOpMinus = "minus"
+)
+
+// IsExpr reports whether the path combines other paths rather than naming one.
+func (p QuotaPath) IsExpr() bool { return p.Op != "" }
+
+// String is the plain path, or "" for an expression.
+func (p QuotaPath) String() string { return p.Text }
+
+// UnmarshalYAML accepts either a scalar (a plain path) or a mapping {op, paths},
+// the same way HeaderValue does.
+func (p *QuotaPath) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		*p = QuotaPath{Text: s}
+		return nil
+	case yaml.MappingNode:
+		type plain QuotaPath
+		var v plain
+		if err := node.Decode(&v); err != nil {
+			return err
+		}
+		*p = QuotaPath(v)
+		return nil
+	default:
+		return fmt.Errorf("a quota path must be a string or {op, paths}, got %s", yamlKindName(node.Kind))
+	}
+}
+
+// UnmarshalJSON mirrors UnmarshalYAML, so a declaration stored by an older build
+// as a plain string still decodes.
+func (p *QuotaPath) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		*p = QuotaPath{}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*p = QuotaPath{Text: s}
+		return nil
+	}
+	type plain QuotaPath
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*p = QuotaPath(v)
+	return nil
+}
+
+// MarshalYAML writes the string shape back as a scalar, so a declaration that
+// used it keeps its compact form in the exported config.
+func (p QuotaPath) MarshalYAML() (any, error) {
+	if !p.IsExpr() {
+		return p.Text, nil
+	}
+	type plain QuotaPath
+	return plain(p), nil
+}
+
+// MarshalJSON mirrors MarshalYAML.
+func (p QuotaPath) MarshalJSON() ([]byte, error) {
+	if !p.IsExpr() {
+		return json.Marshal(p.Text)
+	}
+	type plain QuotaPath
+	return json.Marshal(plain(p))
+}
 
 // QuotaPathKind is how a parsed path's value is read and shown.
 type QuotaPathKind int
@@ -95,9 +206,23 @@ const (
 // to walk.
 type ParsedQuotaPath struct {
 	Kind QuotaPathKind
-	// Segments is the dotted route. A segment of all digits indexes a list;
-	// otherwise (or when the container is an object) it is a key.
+	// Segments is the dotted route. A segment of all digits indexes a list; a
+	// bracket segment selects a list entry by one of its fields; otherwise (or
+	// when the container is an object) it is a key.
 	Segments []string
+	// Selects is parallel to Segments: entry i filters the list segment i reaches
+	// when that segment is a bracket selector, and is nil when it is a key.
+	Selects []*QuotaSelect
+	// Marker is Kind restated, so a caller can tell "this declaration carries no
+	// marker" from "this declaration's marker does not describe its value".
+	Marker QuotaPathKind
+}
+
+// QuotaSelect is a bracket segment: of the list this segment reaches, take the
+// first entry whose Field holds Token.
+type QuotaSelect struct {
+	Field string
+	Token string
 }
 
 // ErrQuotaPathEmpty is returned for an unset path.
@@ -105,7 +230,7 @@ var ErrQuotaPathEmpty = errors.New("path is empty")
 
 // quotaPathArithmetic explains the one thing users reach for that this grammar
 // refuses, so a rejected path teaches the right fix.
-const quotaPathArithmetic = "arithmetic is not supported; use scale for a fixed divisor, or declare an amount window with limit"
+const quotaPathArithmetic = "division is not supported in a path; use scale for a fixed divisor, or {op, paths} to combine paths"
 
 // ParseQuotaPath parses one quota path expression. It is the single definition of
 // the grammar: validation here and evaluation in internal/quota both go through
@@ -140,27 +265,97 @@ func ParseQuotaPath(src string) (ParsedQuotaPath, error) {
 			"path %q may carry only one marker, at the start ($, money) or the end (%%, percentage)", src)
 	}
 
-	segments := strings.Split(rest, ".")
-	for _, seg := range segments {
-		if seg == "" {
-			return ParsedQuotaPath{}, fmt.Errorf("path %q has an empty segment", src)
+	// Split before judging characters: a bracket selector legitimately holds "=",
+	// "[" and "]", which are unsupported everywhere else, so the segment parser has
+	// to see the boundary to say which case it is looking at.
+	raw := strings.Split(rest, ".")
+	parsed := ParsedQuotaPath{
+		Kind:     kind,
+		Marker:   kind,
+		Segments: make([]string, len(raw)),
+		Selects:  make([]*QuotaSelect, len(raw)),
+	}
+	for i, seg := range raw {
+		key, sel, err := parseQuotaSegment(seg, src)
+		if err != nil {
+			return ParsedQuotaPath{}, err
 		}
+		parsed.Segments[i] = key
+		parsed.Selects[i] = sel
+	}
+	return parsed, nil
+}
+
+// parseQuotaSegment splits one segment into the key it names and, when it is a
+// bracket selector, the field and token it filters by.
+//
+//	limits          a key, or an index when the container is a list
+//	limits[unit=3]  the entry of limits[] whose unit is 3
+//
+// The token is deliberately unquoted and restricted to the same characters a key
+// uses. One form then covers a string field ("general") and a number (3) without
+// adding a quoting or escaping rule that a second implementation would have to
+// mirror exactly.
+func parseQuotaSegment(seg, src string) (string, *QuotaSelect, error) {
+	if seg == "" {
+		return "", nil, fmt.Errorf("path %q has an empty segment", src)
+	}
+	open := strings.IndexByte(seg, '[')
+	if open < 0 {
 		for _, r := range seg {
 			if !quotaKeyRune(r) {
-				return ParsedQuotaPath{}, fmt.Errorf("path %q has an unsupported character %q in segment %q", src, r, seg)
+				return "", nil, fmt.Errorf("path %q has an unsupported character %q in segment %q", src, r, seg)
+			}
+		}
+		return seg, nil, nil
+	}
+
+	key := seg[:open]
+	if key == "" {
+		return "", nil, fmt.Errorf("path %q has a selector with no key before it", src)
+	}
+	for _, r := range key {
+		if !quotaKeyRune(r) {
+			return "", nil, fmt.Errorf("path %q has an unsupported character %q in segment %q", src, r, seg)
+		}
+	}
+	// One selector per segment, closing it.
+	if strings.Count(seg, "[") != 1 || !strings.HasSuffix(seg, "]") {
+		return "", nil, fmt.Errorf("path %q has a malformed selector in segment %q; write it as key[field=value]", src, seg)
+	}
+	body := seg[open+1 : len(seg)-1]
+	eq := strings.IndexByte(body, '=')
+	if eq < 0 {
+		return "", nil, fmt.Errorf("path %q has a selector without '=' in segment %q; write it as key[field=value]", src, seg)
+	}
+	field, token := body[:eq], body[eq+1:]
+	if field == "" {
+		return "", nil, fmt.Errorf("path %q has a selector naming no field in %q", src, seg)
+	}
+	if token == "" {
+		return "", nil, fmt.Errorf("path %q has a selector with no value in %q", src, seg)
+	}
+	for _, part := range []struct{ label, text string }{{"field", field}, {"value", token}} {
+		for _, r := range part.text {
+			if !quotaKeyRune(r) {
+				return "", nil, fmt.Errorf("path %q has an unsupported character %q in the selector %s of %q",
+					src, r, part.label, seg)
 			}
 		}
 	}
-	return ParsedQuotaPath{Kind: kind, Segments: segments}, nil
+	return key, &QuotaSelect{Field: field, Token: token}, nil
 }
 
-// checkQuotaPathChars rejects everything outside the grammar before the parser
-// tries to interpret it, naming the mistakes worth naming.
+// checkQuotaPathChars rejects what cannot be part of any segment, leaving each
+// segment's own shape to parseQuotaSegment.
 //
-// Division and addition are singled out because the path users most often reach
-// for is a unit conversion ("data.quota / 500000"), and answering "unsupported
-// character" would hide the actual fix. A '*' is left as a plain unsupported
-// character: it reads as a wildcard far more often than as a multiplication.
+// Division and addition are named because the paths users most often reach for
+// are a unit conversion ("data.quota / 500000") and a subtraction
+// ("total_credits - total_usage"). Both are expressible now — scale for the
+// divisor, {op, paths} for the arithmetic — so the message points at the fix
+// instead of at an "unsupported character" that hides it. A '*' stays a plain
+// unsupported character: it reads as a wildcard far more often than as a
+// multiplication.
 func checkQuotaPathChars(src string) error {
 	body := strings.TrimSuffix(strings.TrimPrefix(src, "$"), "%")
 	if strings.ContainsAny(body, "/+") {
@@ -172,7 +367,8 @@ func checkQuotaPathChars(src string) error {
 			return fmt.Errorf("path %q has a non-ASCII character", src)
 		case r <= ' ' || r == 0x7f:
 			return fmt.Errorf("path %q has whitespace", src)
-		case r != '-' && strings.ContainsRune("*()[]{}<>|&=?!~^@#\\\"'`,:;", r):
+		case r != '-' && r != '=' && r != '[' && r != ']' &&
+			strings.ContainsRune("*(){}<>|&?!~^@#\\\"'`,:;", r):
 			return fmt.Errorf("path %q has an unsupported character %q", src, r)
 		}
 	}
@@ -193,15 +389,50 @@ func quotaKeyRune(r rune) bool {
 
 // Validate reports why this path cannot be used, or nil when it can.
 func (p QuotaPath) Validate(field string) error {
-	if _, err := ParseQuotaPath(string(p)); err != nil {
-		return fmt.Errorf("%s: %w", field, err)
+	if !p.IsExpr() {
+		if _, err := ParseQuotaPath(p.Text); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		return nil
+	}
+	switch p.Op {
+	case QuotaOpSum, QuotaOpMinus:
+	default:
+		return fmt.Errorf("%s.op %q is not an operation; use %q or %q", field, p.Op, QuotaOpSum, QuotaOpMinus)
+	}
+	// minus subtracts every later operand from the first, so it needs at least two;
+	// sum of one is a no-op worth refusing so the intent is stated plainly. The
+	// upper bound keeps a declaration readable and the walk bounded.
+	if len(p.Paths) < 2 {
+		return fmt.Errorf("%s: %q needs at least two paths, got %d", field, p.Op, len(p.Paths))
+	}
+	if len(p.Paths) > 8 {
+		return fmt.Errorf("%s: %q takes at most 8 paths, got %d", field, p.Op, len(p.Paths))
+	}
+	for i, operand := range p.Paths {
+		parsed, err := ParseQuotaPath(operand)
+		if err != nil {
+			return fmt.Errorf("%s.paths[%d]: %w", field, i, err)
+		}
+		// A marker belongs on the combined value, not on a component: a sum of
+		// dollars and percentages is not a thing a vendor reports, and accepting the
+		// marker here would silently ignore it.
+		if parsed.Kind != QuotaPlain {
+			return fmt.Errorf("%s.paths[%d]: %q must not carry a $ or %% marker; mark the whole %s instead",
+				field, i, operand, p.Op)
+		}
 	}
 	return nil
 }
 
-// Kind is the marker this path carries, or QuotaPlain for an unparsable one.
+// Kind is the marker this path carries, or QuotaPlain for an unparsable path or an
+// expression. A combined value has no single unit a marker could state, so the
+// arithmetic form reports QuotaPlain and a currency must be declared beside it.
 func (p QuotaPath) Kind() QuotaPathKind {
-	parsed, err := ParseQuotaPath(string(p))
+	if p.IsExpr() {
+		return QuotaPlain
+	}
+	parsed, err := ParseQuotaPath(p.Text)
 	if err != nil {
 		return QuotaPlain
 	}
@@ -214,7 +445,12 @@ func (q *QuotaCfg) IsEmpty() bool {
 	if q == nil {
 		return true
 	}
-	return q.URL == "" && q.Balance == "" && q.Currency == "" && q.Scale == 0 && len(q.Windows) == 0
+	return q.URL == "" && q.Balance.IsZero() && q.Currency == "" && q.Scale == 0 && len(q.Windows) == 0
+}
+
+// IsZero reports whether the path holds nothing, in either shape.
+func (p QuotaPath) IsZero() bool {
+	return !p.IsExpr() && p.Text == ""
 }
 
 // Validate reports why this quota declaration cannot be used, or nil when it can.
@@ -230,10 +466,10 @@ func (q *QuotaCfg) Validate(field string) error {
 	if _, err := q.ResolveURL("https://example.invalid"); err != nil {
 		return fmt.Errorf("%s.url: %w", field, err)
 	}
-	if q.Balance == "" && len(q.Windows) == 0 {
+	if q.Balance.IsZero() && len(q.Windows) == 0 {
 		return fmt.Errorf("%s: needs a balance or at least one window", field)
 	}
-	if q.Balance != "" {
+	if !q.Balance.IsZero() {
 		if err := q.Balance.Validate(field + ".balance"); err != nil {
 			return err
 		}
@@ -244,15 +480,18 @@ func (q *QuotaCfg) Validate(field string) error {
 		if math.IsNaN(q.Scale) || math.IsInf(q.Scale, 0) || q.Scale < 0 {
 			return fmt.Errorf("%s.scale: must be a finite positive number", field)
 		}
-		if q.Balance == "" {
+		if q.Balance.IsZero() {
 			return fmt.Errorf("%s.scale: divides the balance, which this declaration does not set", field)
 		}
 	}
 	if q.Currency != "" {
-		if q.Balance == "" {
+		if q.Balance.IsZero() {
 			return fmt.Errorf("%s.currency: labels a balance, which this declaration does not set", field)
 		}
-		if q.Balance.Kind() != QuotaCurrency {
+		// An expression has no marker to carry (Kind() reports QuotaPlain), so a
+		// currency declared beside arithmetic is the only way to name its unit —
+		// and it is exactly what the recipe must state.
+		if !q.Balance.IsExpr() && q.Balance.Kind() != QuotaCurrency {
 			return fmt.Errorf("%s.currency: needs a balance marked as money (\"$…\")", field)
 		}
 		if strings.TrimSpace(q.Currency) == "" {
@@ -272,13 +511,18 @@ func (w *QuotaWindowCfg) Validate(field string) error {
 	if strings.TrimSpace(w.Name) == "" {
 		return fmt.Errorf("%s.name: a window needs a label", field)
 	}
-	if w.Used == "" {
+	if w.Used.IsZero() {
 		return fmt.Errorf("%s.used: a window needs the value to read", field)
 	}
 	if err := w.Used.Validate(field + ".used"); err != nil {
 		return err
 	}
-	if w.Limit != "" {
+	// Summing a window would floor each component at zero, which is meaningful for
+	// a credit pool and meaningless — silently wrong — for a used/limit pair.
+	if w.Used.Op == QuotaOpSum {
+		return fmt.Errorf("%s.used: %q applies to a balance; use %q on a window", field, QuotaOpSum, QuotaOpMinus)
+	}
+	if !w.Limit.IsZero() {
 		if err := w.Limit.Validate(field + ".limit"); err != nil {
 			return err
 		}
@@ -287,7 +531,7 @@ func (w *QuotaWindowCfg) Validate(field string) error {
 			return fmt.Errorf("%s.limit: must not be a percentage", field)
 		}
 	}
-	if w.ResetsAt != "" {
+	if !w.ResetsAt.IsZero() {
 		if err := w.ResetsAt.Validate(field + ".resets_at"); err != nil {
 			return err
 		}
@@ -295,7 +539,7 @@ func (w *QuotaWindowCfg) Validate(field string) error {
 	// Inverting a bare number has no defined meaning: there is nothing to
 	// subtract it from. A percentage inverts against 100, an amount against its
 	// limit.
-	if w.Invert && w.Used.Kind() != QuotaPercent && w.Limit == "" {
+	if w.Invert && w.Used.Kind() != QuotaPercent && w.Limit.IsZero() {
 		return fmt.Errorf("%s.invert: needs a percentage (%%) or a limit to invert against", field)
 	}
 	return nil
