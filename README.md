@@ -8,8 +8,8 @@
 
 <img src="internal/api/web/logo.png" height=200>
 
-[![Go Version](https://img.shields.io/badge/Go-1.26-violet)](https://go.dev/)
-[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-9abede)](https://github.com/Ladbaby/Tresor/releases/latest)
+![](https://img.shields.io/github/downloads/Ladbaby/Tresor/total)
 
 ![](images/architecture.svg)
 
