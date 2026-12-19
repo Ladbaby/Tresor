@@ -481,7 +481,7 @@ func (f *Fetcher) Discover(ctx context.Context, id, endpoint string) (DiscoverRe
 			next = *ds.Quota
 			next.URL = endpoint
 		}
-		next.Balance = config.QuotaPath(candidates[0].Path)
+		next.Balance = config.QuotaPath{Text: candidates[0].Path}
 		if next.Currency == "" && candidates[0].Currency != "" {
 			next.Currency = candidates[0].Currency
 		}
