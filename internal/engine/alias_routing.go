@@ -74,7 +74,33 @@ func (c *aliasCoordinator) prune() {
 	}
 }
 func routeSessionKey(r *http.Request, body []byte, group, model, namespace string) string {
+	identity := routeConversation(r, body)
+	if identity == "" {
+		return ""
+	}
+	if namespace == "" {
+		namespace = middleware.ExtractClientIP(r)
+	}
+	data, _ := json.Marshal([]string{group, model, namespace, identity})
+	return hashRoute(string(data))
+}
+
+// routeConversation is the caller's own identity for this conversation, before
+// it is mixed with the routing target: a header, then a body field, then the
+// opening message. Empty means the request carries no identity at all.
+//
+// It is read on its own, not just to pick a route, because a service that answers
+// on the bot's behalf needs to name the conversation back to the bot — a
+// conversation can elect its own runtime, and only this side knows which
+// conversation a tool call belongs to.
+//
+// X-Tresorbot-Session-Id comes first: Sun sets it on its own calls so Tresor can
+// hand it back, and it must not need Tresor's reserved x-tresor- prefix to work.
+func routeConversation(r *http.Request, body []byte) string {
 	identity := strings.TrimSpace(r.Header.Get("x-tresor-session-id"))
+	if identity == "" {
+		identity = strings.TrimSpace(r.Header.Get("X-Tresorbot-Session-Id"))
+	}
 	if identity == "" {
 		identity = strings.TrimSpace(r.Header.Get("session-id"))
 	}
@@ -97,14 +123,19 @@ func routeSessionKey(r *http.Request, body []byte, group, model, namespace strin
 	if identity == "" {
 		identity = initialContent(body)
 	}
-	if identity == "" {
+	return identity
+}
+
+// conversationID is the conversation as a service should see it: bounded and
+// free of control characters, because it is stored and echoed back. Anything
+// unusable is reported as absent rather than truncated, so a service can never
+// act on a value that silently differs from the one the client meant.
+func conversationID(r *http.Request, body []byte) string {
+	id := routeConversation(r, body)
+	if id == "" || len(id) > 256 || strings.ContainsAny(id, "\r\n\x00") {
 		return ""
 	}
-	if namespace == "" {
-		namespace = middleware.ExtractClientIP(r)
-	}
-	data, _ := json.Marshal([]string{group, model, namespace, identity})
-	return hashRoute(string(data))
+	return id
 }
 func emptyInitialContent(v any) bool {
 	if v == nil {
