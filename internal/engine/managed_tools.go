@@ -652,6 +652,12 @@ func (e *Engine) executeManagedTools(w *statusCaptureWriter, r *http.Request, re
 				}
 			}
 			payload := map[string]any{"execution": ex, "operation_id": opID, "tool": tool.Name, "arguments": json.RawMessage(call.Arguments), "reconcile": !fresh}
+			// The conversation the turn belongs to, so a tool can act on that
+			// conversation alone. Recomputed per call from the same request; it is
+			// one cheap header read and keeps the payload self-describing.
+			if conversation := conversationID(r, result.originalBody); conversation != "" {
+				payload["conversation_id"] = conversation
+			}
 			serviceResp, resultBytes, err := s.serviceFor(owner, decision.Service).Do(r.Context(), integrations.ExecuteTool, payload)
 			if trace != nil {
 				event := inspect.Event{Kind: "tool_result", Generation: generation + 1, ToolName: call.Name, CallID: call.ID, ContentType: "application/json", Body: string(resultBytes)}

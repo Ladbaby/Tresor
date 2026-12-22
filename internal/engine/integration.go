@@ -222,6 +222,11 @@ func (e *Engine) prepareIntegration(w *statusCaptureWriter, r *http.Request, res
 	var owner *ExternalPlugin
 	var decision jsplugins.Decision
 	input := map[string]any{"context": ctx.invocationContext(), "routing": jsonObject(routingContext(result, downstreamFormat, format)), "execution": nil, "request": map[string]any{"method": r.Method, "path": r.URL.Path, "query": r.URL.RawQuery, "headers": headerSnapshot(r.Header, declaredHeaderSet(ctx))}, "body": payload(result.originalBody)}
+	// The conversation this turn belongs to, when the request identifies one. A
+	// service that answers as a bot needs it to act on that conversation alone.
+	if conversation := conversationID(r, result.originalBody); conversation != "" {
+		input["conversation"] = conversation
+	}
 	if ex := executionFromRequest(r); ex != nil {
 		input["execution"] = map[string]any{"id": ex.ExecutionID, "subject": ex.Subject, "assignment": ex.AssignmentID, "epoch": ex.Epoch}
 	}
