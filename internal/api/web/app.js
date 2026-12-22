@@ -1154,7 +1154,7 @@ async function loadDownstreams() {
         } else {
             _currentDownstreamId = null;
             document.getElementById('downstreams-detail').innerHTML =
-                '<div class="downstreams-detail-empty">No providers yet. Click ＋ Add Provider.</div>';
+                '<div class="downstreams-detail-empty">No providers yet. Click Fetch Providers.</div>';
         }
         // Load readings alongside the list so a chip appears with the row it
         // belongs to rather than a moment later.
