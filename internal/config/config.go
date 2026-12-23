@@ -476,6 +476,9 @@ func Load(configPath string) (*AppConfig, error) {
 	if cfg.PluginCacheDir != "" {
 		cfg.PluginCacheDir = expandTilde(cfg.PluginCacheDir)
 	}
+	if cfg.ProviderCacheDir != "" {
+		cfg.ProviderCacheDir = expandTilde(cfg.ProviderCacheDir)
+	}
 
 	// Initialize empty slices to avoid nil
 	if cfg.Downstreams == nil {
@@ -576,13 +579,20 @@ func resolveConfigPath(configPath string) string {
 	return ""
 }
 
-// expandTilde replaces leading ~ with the user's home directory.
+// expandTilde replaces a leading "~" or "~/" with the user's home directory.
+// A path like "~user/..." is left alone: resolving another account's home is not
+// something a config file should be able to ask for. When the home directory is
+// unknown the path is returned unchanged rather than silently joining onto "".
 func expandTilde(path string) string {
-	if len(path) > 0 && path[0] == '~' {
+	if path == "~" || strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
-		if err == nil {
-			return filepath.Join(home, path[2:])
+		if err != nil || home == "" {
+			return path
 		}
+		if path == "~" {
+			return home
+		}
+		return filepath.Join(home, path[2:])
 	}
 	return path
 }

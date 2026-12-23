@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -135,5 +136,67 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.BindAddr != "127.0.0.1:11510" || cfg.DBPath == "" {
 		t.Fatalf("defaults not applied: %#v", cfg)
+	}
+}
+
+// Every path setting that documents tilde expansion must actually expand it.
+// A field that is read verbatim silently creates a literal "~" directory in
+// the process working directory.
+func TestLoad_ExpandsTildeInEveryPathSetting(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := `db_path: "~/db/tresor.db"
+socket_path: "~/run/tresor.sock"
+icon_cache_dir: "~/cache/icons/"
+plugin_cache_dir: "~/cache/plugins/"
+provider_cache_dir: "~/cache/providers/"
+`
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{
+		"db_path":            cfg.DBPath,
+		"socket_path":        cfg.SocketPath,
+		"icon_cache_dir":     cfg.IconCacheDir,
+		"plugin_cache_dir":   cfg.PluginCacheDir,
+		"provider_cache_dir": cfg.ProviderCacheDir,
+	} {
+		if strings.HasPrefix(got, "~") {
+			t.Errorf("%s was not expanded: %q", name, got)
+		}
+		if !strings.HasPrefix(got, home) {
+			t.Errorf("%s = %q, want it under home %q", name, got, home)
+		}
+	}
+	if want := filepath.Join(home, "cache", "providers"); cfg.ProviderCacheDir != want {
+		t.Errorf("provider_cache_dir = %q, want %q", cfg.ProviderCacheDir, want)
+	}
+}
+
+// A path that only looks like a tilde path must be left alone, and "~" by itself
+// resolves to the home directory rather than being sliced into an empty path.
+func TestExpandTilde_EdgeCases(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cases := map[string]string{
+		"~":             home,
+		"~/a/b":         filepath.Join(home, "a", "b"),
+		"~other/a":      "~other/a",
+		"~x":            "~x",
+		"relative/~dir": "relative/~dir",
+		"/abs/~/path":   "/abs/~/path",
+		"":              "",
+	}
+	for in, want := range cases {
+		if got := expandTilde(in); got != want {
+			t.Errorf("expandTilde(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
