@@ -126,13 +126,17 @@ func routeConversation(r *http.Request, body []byte) string {
 	return identity
 }
 
-// conversationID is the conversation as a service should see it: bounded and
-// free of control characters, because it is stored and echoed back. Anything
-// unusable is reported as absent rather than truncated, so a service can never
-// act on a value that silently differs from the one the client meant.
+// conversationID is the conversation as a service should see it: free of control
+// characters, because it is stored and echoed back, and passed through without a
+// length cap. Length is the service's concern: an identity like
+// {"first_user":"…"} is routinely longer than 256 bytes (a single Chinese
+// character is three), and dropping it here silently lost every runtime pin the
+// service had stored under it. Anything unusable is reported as absent rather
+// than truncated, so a service can never act on a value that silently differs
+// from the one the client meant.
 func conversationID(r *http.Request, body []byte) string {
 	id := routeConversation(r, body)
-	if id == "" || len(id) > 256 || strings.ContainsAny(id, "\r\n\x00") {
+	if id == "" || strings.ContainsAny(id, "\r\n\x00") {
 		return ""
 	}
 	return id
