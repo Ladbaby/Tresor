@@ -89,6 +89,7 @@ func ParseManagedChatRequest(data []byte) (ChatRequest, error) {
 		if hasOpaque(m) {
 			return ChatRequest{}, fmt.Errorf("%w: opaque reasoning/state unsupported", ErrManagedChat)
 		}
+		normalizeMessageReasoning(m)
 	}
 	return ChatRequest{Raw: raw, Messages: messages, Model: model}, nil
 }
@@ -105,10 +106,111 @@ func textualReasoning(key string, value json.RawMessage) bool {
 	return json.Unmarshal(value, &text) == nil
 }
 
+// reasoningBlockKeys are the fields a reasoning block may carry. Only readable
+// text is kept; signatures and encrypted state are recognised as part of the
+// shape and dropped, because nothing here can interpret or reproduce them.
+var reasoningBlockKeys = map[string]bool{
+	"type": true, "id": true, "index": true, "signature": true, "encrypted_content": true, "data": true, "format": true,
+}
+
+// reasoningText reads a reasoning echo field as plain text. Clients and models
+// send reasoning either as a string or as a list of blocks (`reasoning_content`
+// from Chat clients, `reasoning_details` from Responses clients). Accepting the
+// block form keeps a client's own history readable instead of failing the turn
+// on a field it did not have to send. It reports ok=false when the value is not
+// a reasoning shape at all, so genuinely opaque state is still refused.
+func reasoningText(key string, value json.RawMessage) (string, bool) {
+	switch key {
+	case "reasoning", "reasoning_content", "reasoning_details", "thinking":
+	default:
+		return "", false
+	}
+	trimmed := bytes.TrimSpace(value)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", true
+	}
+	var text string
+	if json.Unmarshal(value, &text) == nil {
+		return text, true
+	}
+	var blocks []map[string]json.RawMessage
+	if json.Unmarshal(value, &blocks) != nil {
+		return "", false
+	}
+	var b strings.Builder
+	for _, block := range blocks {
+		for field, raw := range block {
+			if reasoningBlockKeys[field] {
+				continue
+			}
+			switch field {
+			case "text", "thinking", "detail", "summary":
+				var piece string
+				if json.Unmarshal(raw, &piece) == nil {
+					b.WriteString(piece)
+					continue
+				}
+				// A summary may itself be a list of text blocks.
+				var parts []struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(raw, &parts) == nil {
+					for _, p := range parts {
+						b.WriteString(p.Text)
+					}
+					continue
+				}
+				return "", false
+			default:
+				return "", false
+			}
+		}
+	}
+	return b.String(), true
+}
+
+// normalizeMessageReasoning folds any accepted structured reasoning into plain
+// `reasoning_content` text and drops the structured keys, so the downstream is
+// never handed a shape only one client understands.
+func normalizeMessageReasoning(m ChatMessage) {
+	for _, key := range []string{"reasoning", "reasoning_details", "thinking"} {
+		raw, ok := m[key]
+		if !ok {
+			continue
+		}
+		text, accepted := reasoningText(strings.ToLower(key), raw)
+		if !accepted {
+			continue
+		}
+		delete(m, key)
+		if text == "" {
+			continue
+		}
+		if existing, ok := m["reasoning_content"]; ok {
+			if plain, _ := reasoningText("reasoning_content", existing); plain != "" {
+				continue
+			}
+		}
+		m["reasoning_content"], _ = json.Marshal(text)
+	}
+	if raw, ok := m["reasoning_content"]; ok {
+		if text, accepted := reasoningText("reasoning_content", raw); accepted {
+			if text == "" {
+				delete(m, "reasoning_content")
+			} else if encoded, err := json.Marshal(text); err == nil && string(encoded) != string(raw) {
+				m["reasoning_content"] = encoded
+			}
+		}
+	}
+}
+
 func hasOpaque(m map[string]json.RawMessage) bool {
 	for k, v := range m {
 		lk := strings.ToLower(k)
 		if textualReasoning(k, v) {
+			continue
+		}
+		if _, ok := reasoningText(lk, v); ok {
 			continue
 		}
 		if strings.Contains(lk, "reasoning") || lk == "encrypted_content" || lk == "opaque_state" || lk == "state" {

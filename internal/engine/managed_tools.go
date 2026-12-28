@@ -341,6 +341,16 @@ func (e *Engine) executeManagedTools(w *statusCaptureWriter, r *http.Request, re
 		instruction, _ := json.Marshal(decision.Instructions)
 		messages = append([]ChatMessage{{"role": json.RawMessage(`"system"`), "content": instruction}}, messages...)
 	}
+	// Notices are remarks a service wants the model to read as news that arrived
+	// since the person's last message (a delegated task's answer, say). They go
+	// immediately before the newest user message, on the first generation only:
+	// the transcript, the durable segments and every later generation stay
+	// untouched, so a tool loop or a replayed request cannot show them twice.
+	// Earlier history keeps its exact bytes, which is what lets the downstream
+	// prompt cache still match.
+	if len(decision.Notices) > 0 {
+		messages = insertManagedNotices(messages, decision.Notices)
+	}
 	// Managed history is durable and intentionally fails closed if prior anchors
 	// cannot be reconstructed. The first implementation stores each final turn.
 	generation := 0

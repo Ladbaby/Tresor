@@ -154,12 +154,12 @@ func initialContent(body []byte) string {
 	if json.Unmarshal(body, &obj) != nil {
 		return ""
 	}
+	// The opening user message is the identity. The system prompt is not: a
+	// client rebuilds it as it likes (Cherry Studio adds a retry notice when the
+	// person asks for a fresh answer) and it would fork the conversation — and
+	// with it the runtime pin stored against the old identity — every time the
+	// prompt changed.
 	prefix := map[string]any{}
-	for _, k := range []string{"system", "instructions", "systemInstruction"} {
-		if v, ok := obj[k]; ok {
-			prefix[k] = v
-		}
-	}
 	if text, ok := obj["input"].(string); ok && text != "" {
 		prefix["first_user"] = text
 		b, _ := json.Marshal(prefix)
@@ -170,7 +170,6 @@ func initialContent(body []byte) string {
 			item := object(v)
 			role, _ := item["role"].(string)
 			if role == "system" || role == "developer" {
-				prefix[role] = item
 				continue
 			}
 			if role == "user" || role == "human" {

@@ -237,7 +237,9 @@ func (s *Snapshot) Do(ctx context.Context, op Operation, payload any) (*http.Res
 	if err != nil {
 		return nil, nil, err
 	}
-	const maxRequest = 8 << 20
+	// maxRequest bounds one integration call, including the request body a
+	// service may carry. Conversations with images are larger than text alone.
+	const maxRequest = 16 << 20
 	if len(wrapped) > maxRequest {
 		return nil, nil, errors.New("integration request exceeds configured limit")
 	}

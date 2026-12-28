@@ -27,6 +27,19 @@ type Decision struct {
 	Instructions string        `json:"instructions,omitempty"`
 	Tools        []HostTool    `json:"tools,omitempty"`
 	Stream       *StreamPolicy `json:"stream,omitempty"`
+	// Notices are short remarks the service wants the model to see immediately
+	// before the person's newest message, such as the result of a task that
+	// finished while they were away. They are inserted at request time and
+	// never stored in the transcript, so a retried or replayed request cannot
+	// show the same remark twice.
+	Notices []Notice `json:"notices,omitempty"`
+}
+
+// Notice is one such remark. Only its content is sent; the role is always
+// user, because a system message in the middle of a conversation would be
+// treated as a new instruction from the operator rather than as news.
+type Notice struct {
+	Content string `json:"content"`
 }
 
 // StreamPolicy shapes the content of a streaming managed response. The
@@ -121,7 +134,7 @@ func ValidateDecision(value map[string]any) (Decision, error) {
 		allowed["operation"] = true
 		allowed["payload"] = true
 	case "managedTools":
-		for _, key := range []string{"service", "codec", "instructions", "tools", "stream"} {
+		for _, key := range []string{"service", "codec", "instructions", "tools", "stream", "notices"} {
 			allowed[key] = true
 		}
 	}
@@ -172,6 +185,20 @@ func ValidateDecision(value map[string]any) (Decision, error) {
 		}
 		if len(d.Tools) > 128 || len(d.Instructions) > 65536 {
 			return d, fmt.Errorf("managed tool limits exceeded")
+		}
+		if len(d.Notices) > 8 {
+			return d, fmt.Errorf("too many notices")
+		}
+		total := 0
+		for _, n := range d.Notices {
+			trimmed := strings.TrimSpace(n.Content)
+			if trimmed == "" || len(n.Content) > 16384 || strings.ContainsRune(n.Content, 0) {
+				return d, fmt.Errorf("invalid notice")
+			}
+			total += len(n.Content)
+		}
+		if total > 32768 {
+			return d, fmt.Errorf("notice limits exceeded")
 		}
 		seen := map[string]bool{}
 		for _, t := range d.Tools {

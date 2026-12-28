@@ -3,6 +3,8 @@ package engine
 import (
 	"encoding/json"
 	"strings"
+
+	"tresor/internal/jsplugins"
 )
 
 // canonicalMessage builds a plain canonical Chat message with string content.
@@ -134,4 +136,31 @@ func remapToolCallID(message ChatMessage, name string, arguments json.RawMessage
 		message["tool_calls"], _ = json.Marshal(calls)
 		return
 	}
+}
+
+// insertManagedNotices places each notice as a canonical user message
+// immediately before the newest user message in messages. With no user message
+// at all (a request carrying only a system prompt or tool results) they go last,
+// so the model still reads them.
+//
+// Notices are added to the working slice only, after the durable history was
+// reconstructed, and are never appended to the transcript or to a segment. They
+// therefore exist for exactly this one downstream request, and the history the
+// prompt cache matches stays byte-identical.
+func insertManagedNotices(messages []ChatMessage, notices []jsplugins.Notice) []ChatMessage {
+	at := len(messages)
+	for i := len(messages) - 1; i >= 0; i-- {
+		var role string
+		if json.Unmarshal(messages[i]["role"], &role) == nil && role == "user" {
+			at = i
+			break
+		}
+	}
+	out := make([]ChatMessage, 0, len(messages)+len(notices))
+	out = append(out, messages[:at]...)
+	for _, n := range notices {
+		out = append(out, canonicalMessage("user", n.Content))
+	}
+	out = append(out, messages[at:]...)
+	return out
 }

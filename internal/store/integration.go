@@ -65,6 +65,19 @@ func (s *Store) BeginManagedInference(in ManagedInference, canonicalPayload []by
 		if subtle.ConstantTimeCompare(old.PayloadHash, h[:]) != 1 {
 			return nil, false, ErrInferenceConflict
 		}
+		// A row settled at startup was running when the process died; the caller
+		// would otherwise recover its checkpoints and then fail to finalize,
+		// because settling is only defined for a running row. Claiming it again
+		// restores exactly the state the retry expects: a running turn.
+		if old.Status == "abandoned" {
+			if _, err = tx.Exec(`UPDATE managed_inferences SET status='running' WHERE execution_id=? AND epoch=? AND inference_id=?`, old.ExecutionID, old.Epoch, old.InferenceID); err != nil {
+				return nil, false, err
+			}
+			if err = tx.Commit(); err != nil {
+				return nil, false, err
+			}
+			old.Status = "running"
+		}
 		old.Route = json.RawMessage(route)
 		old.Snapshot = json.RawMessage(snapshot)
 		return &old, false, nil

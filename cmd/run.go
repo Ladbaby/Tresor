@@ -91,6 +91,15 @@ func runDaemon(cfg *config.AppConfig) error {
 	// Build engine
 	eng := engine.New(s)
 
+	// A managed inference left 'running' by the previous process can never be
+	// finished -- its execution id belongs to the request that started it -- so
+	// settling it here stops rows accumulating that nothing will ever read.
+	if n, err := s.AbandonManagedInferences(); err != nil {
+		log.Printf("warning: abandon stale managed inferences failed: %v", err)
+	} else if n > 0 {
+		log.Printf("settled %d managed inference(s) left running by the previous process", n)
+	}
+
 	// Purge usage_stats rows older than the retention window. This runs once
 	// at startup to catch up on any backlog (e.g. after a long downtime) and
 	// bounds the size of the table on disk.
