@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"tresor/internal/jsplugins"
 )
 
 // TestParseStreamError covers the in-band SSE error classifier. The critical
@@ -372,5 +374,56 @@ func TestHandleProxy_StreamErrorWithTransformPipeline(t *testing.T) {
 	}
 	if *attempts != 1 {
 		t.Errorf("expected exactly 1 downstream call, got %d", *attempts)
+	}
+}
+
+// TestManagedStreamerForwardsModelReasoning covers the fix for a streamed answer
+// that reached the client with only "Thinking…" keepalives in its thinking
+// block. The model's own reasoning_content deltas must be relayed into the
+// thinking channel, while a status frame stays distinguishable from them so a
+// client does not present "Working…" as a chain of thought.
+func TestManagedStreamerForwardsModelReasoning(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := newStatusCaptureWriter(rec)
+	heartbeat := true
+	s := newManagedStreamer(w, jsplugins.Decision{Stream: &jsplugins.StreamPolicy{Heartbeat: &heartbeat}}, false, nil)
+	s.commit()
+
+	// A planning turn that calls tools: its reasoning and text are discarded.
+	if err := s.onData(`{"choices":[{"delta":{"reasoning_content":"I should check the file","content":"Let me look"}}]}`); err != nil {
+		t.Fatalf("planning chunk: %v", err)
+	}
+	if err := s.onData(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}`); err != nil {
+		t.Fatalf("tool call chunk: %v", err)
+	}
+	// The final answer: enough text to commit to live streaming, preceded by the
+	// real reasoning the model emitted for it.
+	if err := s.onData(`{"choices":[{"delta":{"reasoning_content":"17 times 23 is 391."}}]}`); err != nil {
+		t.Fatalf("reasoning chunk: %v", err)
+	}
+	long := strings.Repeat("The product is 391. ", 30)
+	if err := s.onData(fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, long)); err != nil {
+		t.Fatalf("content chunk: %v", err)
+	}
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "17 times 23 is 391.") {
+		t.Errorf("the model's reasoning never reached the client: %q", body)
+	}
+	if strings.Contains(body, "I should check the file") {
+		t.Errorf("a tool-calling turn's planning leaked as reasoning: %q", body)
+	}
+	// Status lines carry the marker so a client can tell them apart; the model's
+	// own reasoning must not carry it, or the client would drop it as keepalive.
+	status := chatRenderer{}.FrameProgress("Waiting for Bash…\n")
+	if !strings.Contains(string(status), `"tresor":{"progress":true}`) {
+		t.Errorf("status frame is not marked as progress: %s", status)
+	}
+	reasoning := chatRenderer{}.FrameReasoning("17 times 23 is 391.")
+	if strings.Contains(string(reasoning), "progress") {
+		t.Errorf("reasoning frame carries the progress marker: %s", reasoning)
+	}
+	if !strings.Contains(body, string(reasoning)) {
+		t.Errorf("real reasoning was not streamed as a reasoning frame: %q", body)
 	}
 }

@@ -610,6 +610,12 @@ func (r *responsesRenderer) FrameProgress(text string) []byte {
 	})
 }
 
+// FrameReasoning renders the model's own thinking as a reasoning summary delta.
+// Responses carries a single reasoning channel, so it shares the status shape.
+func (r *responsesRenderer) FrameReasoning(text string) []byte {
+	return r.FrameProgress(text)
+}
+
 // FrameContent renders answer text as an output_text delta.
 func (r *responsesRenderer) FrameContent(text string) []byte {
 	r.text.WriteString(text)

@@ -60,6 +60,26 @@ func (chatRenderer) FrameStart() []byte { return nil }
 func (chatRenderer) FrameProgress(text string) []byte {
 	chunk, err := json.Marshal(map[string]any{
 		"id": "chatcmpl-managed", "object": "chat.completion.chunk", "created": time.Now().Unix(),
+		// The marker tells a client this reasoning_content is a waiting status,
+		// not the model's chain of thought, so it can be kept out of the
+		// thinking block while an older client still renders it as thinking.
+		"tresor": map[string]any{"progress": true},
+		"choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{"reasoning_content": text}, "finish_reason": nil,
+		}},
+	})
+	if err != nil {
+		return nil
+	}
+	return sseData(chunk)
+}
+
+// FrameReasoning renders the model's own chain of thought. It travels in
+// reasoning_content like the status line but carries no progress marker, so
+// the client presents it as real thinking rather than a waiting indicator.
+func (chatRenderer) FrameReasoning(text string) []byte {
+	chunk, err := json.Marshal(map[string]any{
+		"id": "chatcmpl-managed", "object": "chat.completion.chunk", "created": time.Now().Unix(),
 		"choices": []any{map[string]any{
 			"index": 0, "delta": map[string]any{"reasoning_content": text}, "finish_reason": nil,
 		}},

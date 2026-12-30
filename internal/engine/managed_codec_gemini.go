@@ -538,6 +538,12 @@ func (r *geminiRenderer) FrameProgress(text string) []byte {
 	return geminiChunk(r.model, map[string]any{"text": text, "thought": true})
 }
 
+// FrameReasoning renders the model's own thinking as a thought part. Gemini's
+// wire carries one thought channel, so it shares the status shape.
+func (r *geminiRenderer) FrameReasoning(text string) []byte {
+	return r.FrameProgress(text)
+}
+
 // FrameFinish renders the final chunk with its stop reason and usage.
 func (r *geminiRenderer) FrameFinish(usage json.RawMessage) []byte {
 	payload := map[string]any{

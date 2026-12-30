@@ -490,6 +490,12 @@ func (r *anthropicRenderer) FrameProgress(text string) []byte {
 	})
 }
 
+// FrameReasoning renders the model's own thinking. Anthropic's wire has one
+// thinking block, so it shares the delta shape with the status line.
+func (r *anthropicRenderer) FrameReasoning(text string) []byte {
+	return r.FrameProgress(text)
+}
+
 // FrameContent closes the thinking block and opens the text block before the
 // first answer delta, so the client renders them separately.
 func (r *anthropicRenderer) FrameContent(text string) []byte {

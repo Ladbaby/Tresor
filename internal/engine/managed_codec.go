@@ -48,8 +48,13 @@ type StreamRenderer interface {
 	// FrameStart opens the stream (e.g. Anthropic's message_start). May be nil.
 	FrameStart() []byte
 	// FrameProgress renders a waiting/status delta. Warmup text is the initial
-	// status already carried by FrameStart, when the format has one.
+	// status already carried by FrameStart, when the format has one. A status is
+	// not the model's thinking: it must be distinguishable from
+	// FrameReasoning so a client does not present "Working…" as a chain of
+	// thought.
 	FrameProgress(text string) []byte
+	// FrameReasoning renders the model's own chain of thought.
+	FrameReasoning(text string) []byte
 	// FrameContent renders answer text.
 	FrameContent(text string) []byte
 	// FrameFinish renders the terminal turn, including usage when present.

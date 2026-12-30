@@ -43,6 +43,12 @@ type managedStreamer struct {
 	// publish path knows not to re-send the stored wire.
 	output bool
 	hold   bytes.Buffer
+	// reasoning buffers the model's own thinking for the current turn until the
+	// turn commits to live streaming. A held turn is published from the stored
+	// wire (which already carries reasoning), so the buffer is only flushed once
+	// the answer proves final; it stays a buffer until then so a tool-calling
+	// intermediate turn can discard its planning text like the held content.
+	reasoning bytes.Buffer
 	// usage carries the downstream usage block (if any) so a synthesized
 	// finish still reports token statistics.
 	usage json.RawMessage
@@ -173,6 +179,17 @@ func (s *managedStreamer) progressFrame(text string) []byte {
 	return append(s.openBlock("progress"), s.renderer.FrameProgress(text)...)
 }
 
+// reasoningFrame renders the model's own chain of thought in the client's
+// format, in the same thinking channel a status uses but distinguishable from
+// it. It shares the block bookkeeping so a format with typed blocks opens the
+// thinking block exactly once.
+func (s *managedStreamer) reasoningFrame(text string) []byte {
+	if s.block == "content" {
+		return nil
+	}
+	return append(s.openBlock("progress"), s.renderer.FrameReasoning(text)...)
+}
+
 // terminates reports whether the renderer writes an explicit closing turn.
 func terminates(renderer StreamRenderer) bool {
 	t, ok := renderer.(streamTerminator)
@@ -296,9 +313,36 @@ func (s *managedStreamer) onData(data string) error {
 		// planning text and stop treating the rest of the turn as an answer.
 		s.mu.Lock()
 		s.hold.Reset()
+		s.reasoning.Reset()
 		s.turnLive = false
 		s.mu.Unlock()
 		return nil
+	}
+	// The model's own reasoning belongs in the client's thinking block. It is
+	// buffered with the held answer so a planning turn that calls tools
+	// discards it too, and flushed ahead of the answer once the turn proves to
+	// be the final reply. Without this the client only ever saw the heartbeat
+	// status text, never the real chain of thought.
+	if piece := reasoningDelta(delta); piece != "" {
+		s.mu.Lock()
+		if s.finished {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.turnLive {
+			if err := s.writeProgressLocked(piece); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			s.mu.Unlock()
+		} else {
+			if s.reasoning.Len()+len(piece) > externalCollectionLimit {
+				s.mu.Unlock()
+				return ErrManagedChat
+			}
+			s.reasoning.WriteString(piece)
+			s.mu.Unlock()
+		}
 	}
 	// Only visible answer text counts toward the answer. The model's reasoning
 	// is internal: it must never be re-emitted as answer content, because the
@@ -335,11 +379,76 @@ func (s *managedStreamer) onData(data string) error {
 	// planning: flush what we held as the first progressive chunk, then keep
 	// streaming the remaining content deltas.
 	pending := append([]byte(nil), s.hold.Bytes()...)
+	pendingReasoning := append([]byte(nil), s.reasoning.Bytes()...)
 	s.hold.Reset()
+	s.reasoning.Reset()
 	s.turnLive = true
 	s.output = true
 	s.mu.Unlock()
+	if err := s.writeProgress(pendingReasoning); err != nil {
+		return err
+	}
 	return s.writeContent(pending)
+}
+
+// writeProgressLocked emits the model's own reasoning as a thinking frame while
+// the caller already holds s.mu. Unlike a heartbeat status it carries no
+// trailing line break: these are the model's words, not a progress line.
+func (s *managedStreamer) writeProgressLocked(text string) error {
+	if text == "" || s.finished {
+		return nil
+	}
+	frame := s.reasoningFrame(text)
+	if frame == nil {
+		return nil
+	}
+	if _, err := s.w.Write(frame); err != nil {
+		return err
+	}
+	s.w.Flush()
+	return nil
+}
+
+// writeProgress emits model reasoning with the lock held by the helper.
+func (s *managedStreamer) writeProgress(text []byte) error {
+	if len(text) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeProgressLocked(string(text))
+}
+
+// reasoningDelta reads one chunk's reasoning text, accepting the two spellings
+// providers use. Empty when the chunk carried none.
+func reasoningDelta(delta map[string]json.RawMessage) string {
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		raw, ok := delta[key]
+		if !ok || string(raw) == "null" {
+			continue
+		}
+		var piece string
+		if json.Unmarshal(raw, &piece) == nil && piece != "" {
+			return piece
+		}
+	}
+	return ""
+}
+
+// messageReasoning reads the reasoning a stored assistant message carries, in
+// the same two spellings a stream uses. Empty when it has none.
+func messageReasoning(message ChatMessage) string {
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		raw, ok := message[key]
+		if !ok || string(raw) == "null" {
+			continue
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil && text != "" {
+			return text
+		}
+	}
+	return ""
 }
 
 // relay forwards one upstream chunk, recording that the client saw answer
@@ -391,7 +500,7 @@ func (s *managedStreamer) relayRendered(data string) {
 	}
 	for _, choice := range chunk.Choices {
 		if choice.Delta.ReasoningContent != "" {
-			if _, err := s.w.Write(s.progressFrame(choice.Delta.ReasoningContent)); err != nil {
+			if _, err := s.w.Write(s.reasoningFrame(choice.Delta.ReasoningContent)); err != nil {
 				return
 			}
 		}
@@ -451,6 +560,11 @@ func (s *managedStreamer) publishStored(canonical []byte) error {
 		_ = json.Unmarshal(raw, &text)
 	}
 	usage := root["usage"]
+	if reasoning := messageReasoning(message); reasoning != "" {
+		if _, err := s.w.Write(s.reasoningFrame(reasoning)); err != nil {
+			return err
+		}
+	}
 	if text != "" {
 		if _, err := s.w.Write(s.openBlock("content")); err != nil {
 			return err
@@ -504,6 +618,11 @@ func (s *managedStreamer) finishTurn() error {
 	// A held turn that never proved large enough is published here.
 	held := !s.live && !s.turnLive && s.hold.Len() > 0
 	if held {
+		if s.reasoning.Len() > 0 {
+			if _, err := s.w.Write(s.reasoningFrame(s.reasoning.String())); err != nil {
+				return err
+			}
+		}
 		if _, err := s.w.Write(s.openBlock("content")); err != nil {
 			return err
 		}
@@ -513,6 +632,7 @@ func (s *managedStreamer) finishTurn() error {
 		s.output = true
 	}
 	s.hold.Reset()
+	s.reasoning.Reset()
 	// A format with an explicit turn end needs its closing frames whether the
 	// answer streamed live or was just flushed above; omitting them leaves the
 	// client without a stop reason.
