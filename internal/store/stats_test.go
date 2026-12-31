@@ -152,6 +152,202 @@ func TestTotalStats_NoCacheData(t *testing.T) {
 	}
 }
 
+// The cache-token display setting only changes the sums handed to the
+// Dashboard; it must not move the cache-hit rate, which is a property of the
+// traffic. Both readings of the same rows are asserted here so a future change
+// to one cannot quietly drag the other along.
+func TestTotalStats_IncludeCacheInTotals(t *testing.T) {
+	s := newTestStore(t)
+	// fresh input=70, cache_read=30, cache_write=10.
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "claude-opus-4-7",
+		70, 50, 10, 30); err != nil {
+		t.Fatalf("record stats: %v", err)
+	}
+	from, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T00:00:00Z")
+	to, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T23:59:59Z")
+
+	off, _, _, offRate, err := s.TotalStats(StatsQuery{From: from, To: to})
+	if err != nil {
+		t.Fatalf("total stats (exclusive): %v", err)
+	}
+	if off != 70 {
+		t.Errorf("exclusive input: got %d, want 70", off)
+	}
+
+	on, out, _, onRate, err := s.TotalStats(StatsQuery{From: from, To: to, IncludeCacheInTotals: true})
+	if err != nil {
+		t.Fatalf("total stats (inclusive): %v", err)
+	}
+	if on != 100 {
+		t.Errorf("inclusive input: got %d, want 100 (70 fresh + 30 cached)", on)
+	}
+	if out != 50 {
+		t.Errorf("inclusive output: got %d, want 50 (untouched by the setting)", out)
+	}
+	if offRate == nil || onRate == nil {
+		t.Fatalf("expected non-nil rate both ways, got off=%v on=%v", offRate, onRate)
+	}
+	if math.Abs(*offRate-*onRate) > 1e-12 {
+		t.Errorf("rate moved with the display setting: off=%f on=%f", *offRate, *onRate)
+	}
+	// 30 / (70 + 30 + 10) — cache writes stay in the denominator.
+	if want := 30.0 / 110.0; math.Abs(*onRate-want) > 1e-9 {
+		t.Errorf("rate: got %f, want %f", *onRate, want)
+	}
+}
+
+// Every row-level query has to fold the cached part in, not just the grand
+// total — otherwise the summary card and the tables under it disagree.
+func TestAggregates_IncludeCacheInTotals(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "claude-opus-4-7",
+		70, 50, 0, 30); err != nil {
+		t.Fatalf("record stats: %v", err)
+	}
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "claude-sonnet-4-5",
+		10, 5, 0, 5); err != nil {
+		t.Fatalf("record stats 2: %v", err)
+	}
+	from, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T00:00:00Z")
+	to, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T23:59:59Z")
+	q := StatsQuery{From: from, To: to, IncludeCacheInTotals: true}
+
+	rows, err := s.AggregateStats(q)
+	if err != nil {
+		t.Fatalf("aggregate stats: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 model rows, got %d", len(rows))
+	}
+	// claude-opus-4-7: 70 + 30 = 100 fresh-plus-cached.
+	for _, r := range rows {
+		if r.Model == "claude-opus-4-7" && r.InputTokens != 100 {
+			t.Errorf("model input: got %d, want 100", r.InputTokens)
+		}
+		if r.Model == "claude-sonnet-4-5" && r.InputTokens != 15 {
+			t.Errorf("sonnet input: got %d, want 15", r.InputTokens)
+		}
+	}
+
+	providers, err := s.AggregateByProvider(q)
+	if err != nil {
+		t.Fatalf("aggregate by provider: %v", err)
+	}
+	if len(providers) != 1 {
+		t.Fatalf("expected 1 provider row, got %d", len(providers))
+	}
+	if providers[0].InputTokens != 115 {
+		t.Errorf("provider input: got %d, want 115", providers[0].InputTokens)
+	}
+
+	if _, err := s.BulkRecordIPUsageStats([]StatsBatchEntry{{
+		Bucket: "2026-06-27T15:00:00Z", ClientIP: "10.0.0.1",
+		InputTokens: 70, OutputTokens: 50, CacheRead: 30,
+	}}); err != nil {
+		t.Fatalf("record ip stats: %v", err)
+	}
+	ips, err := s.AggregateByIP(q)
+	if err != nil {
+		t.Fatalf("aggregate by ip: %v", err)
+	}
+	if len(ips) != 1 || ips[0].InputTokens != 100 {
+		t.Errorf("ip input: got %+v, want one row with input=100", ips)
+	}
+
+	series, err := s.TimeSeries(q, "day")
+	if err != nil {
+		t.Fatalf("time series: %v", err)
+	}
+	if len(series) != 1 || series[0].InputTokens != 115 {
+		t.Errorf("series input: got %+v, want one point with input=115", series)
+	}
+}
+
+// The rate handed to the client must be computed from the fresh input, so it
+// survives the display setting folding the cached part into input_tokens.
+func TestAggregates_CacheHitRateIndependentOfDisplaySetting(t *testing.T) {
+	s := newTestStore(t)
+	// fresh=100, cache_read=50, cache_creation=50 → 50 / 200 = 0.25.
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "claude-opus-4-7",
+		100, 20, 50, 50); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	from, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T00:00:00Z")
+	to, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T23:59:59Z")
+
+	for _, include := range []bool{false, true} {
+		q := StatsQuery{From: from, To: to, IncludeCacheInTotals: include}
+		models, err := s.AggregateStats(q)
+		if err != nil {
+			t.Fatalf("aggregate stats (include=%v): %v", include, err)
+		}
+		if len(models) != 1 || models[0].CacheHitRate == nil {
+			t.Fatalf("include=%v: expected one model row with a rate, got %+v", include, models)
+		}
+		if math.Abs(*models[0].CacheHitRate-0.25) > 1e-9 {
+			t.Errorf("include=%v: model rate = %f, want 0.25", include, *models[0].CacheHitRate)
+		}
+
+		providers, err := s.AggregateByProvider(q)
+		if err != nil {
+			t.Fatalf("aggregate by provider (include=%v): %v", include, err)
+		}
+		if len(providers) != 1 || providers[0].CacheHitRate == nil ||
+			math.Abs(*providers[0].CacheHitRate-0.25) > 1e-9 {
+			t.Errorf("include=%v: provider rate = %+v, want 0.25", include, providers)
+		}
+	}
+
+	// A row with no cache reads gets nil, not 0 — the UI renders "—" for nil
+	// and "0.0%" for zero.
+	if err := s.RecordUsageStats("2026-06-27T16:00:00Z", "openai", "gpt-4o",
+		10, 5, 0, 0); err != nil {
+		t.Fatalf("record 2: %v", err)
+	}
+	models, err := s.AggregateStats(StatsQuery{From: from, To: to, IncludeCacheInTotals: true})
+	if err != nil {
+		t.Fatalf("aggregate stats: %v", err)
+	}
+	for _, m := range models {
+		if m.Model == "gpt-4o" && m.CacheHitRate != nil {
+			t.Errorf("model without cache data: got rate %f, want nil", *m.CacheHitRate)
+		}
+	}
+}
+
+// A cache-heavy row must sort first once the cached part is in the total —
+// the ordering promise is "by total tokens descending".
+func TestAggregateStats_CacheHeavyRowSortsFirst(t *testing.T) {
+	s := newTestStore(t)
+	// fresh-heavy: 100 + 10 = 110 total. cache-heavy: 10 + 200 = 210 total.
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "fresh-heavy",
+		100, 10, 0, 0); err != nil {
+		t.Fatalf("record 1: %v", err)
+	}
+	if err := s.RecordUsageStats("2026-06-27T15:00:00Z", "anthropic", "cache-heavy",
+		10, 0, 0, 200); err != nil {
+		t.Fatalf("record 2: %v", err)
+	}
+	from, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T00:00:00Z")
+	to, _ := time.Parse("2006-01-02T15:04:05Z", "2026-06-27T23:59:59Z")
+
+	off, err := s.AggregateStats(StatsQuery{From: from, To: to})
+	if err != nil {
+		t.Fatalf("aggregate stats (exclusive): %v", err)
+	}
+	if off[0].Model != "fresh-heavy" {
+		t.Errorf("exclusive order: got %q first, want fresh-heavy", off[0].Model)
+	}
+
+	on, err := s.AggregateStats(StatsQuery{From: from, To: to, IncludeCacheInTotals: true})
+	if err != nil {
+		t.Fatalf("aggregate stats (inclusive): %v", err)
+	}
+	if on[0].Model != "cache-heavy" {
+		t.Errorf("inclusive order: got %q first, want cache-heavy", on[0].Model)
+	}
+}
+
 func TestTimeSeries_DailyBuckets(t *testing.T) {
 	s := newTestStore(t)
 

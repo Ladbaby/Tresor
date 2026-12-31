@@ -143,19 +143,23 @@ func (r *Router) handleStats(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	query := store.StatsQuery{From: from, To: to}
-
 	// capture_payloads is included so the frontend can show "N/A" for cache
 	// hit rate when the feature is disabled, even if historical data exists.
+	// The cache-token display flag travels back the same way, so a client can
+	// tell whether the counts it just received include the cached part.
 	runtimeCfgMu.RLock()
 	captureOn := runtimeCfg.CapturePayloads
+	includeCache := runtimeCfg.DashboardIncludeCacheTokens
 	runtimeCfgMu.RUnlock()
+
+	query := store.StatsQuery{From: from, To: to, IncludeCacheInTotals: includeCache}
 
 	// Empty placeholder payload when the store is unavailable (e.g. tests).
 	if r.store == nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"capture_payloads": captureOn,
-			"range":            map[string]string{"from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")},
+			"capture_payloads":               captureOn,
+			"dashboard_include_cache_tokens": includeCache,
+			"range":                          map[string]string{"from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")},
 			"total": map[string]interface{}{
 				"input_tokens":   int64(0),
 				"output_tokens":  int64(0),
@@ -209,7 +213,8 @@ func (r *Router) handleStats(w http.ResponseWriter, req *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"capture_payloads": captureOn,
+		"capture_payloads":               captureOn,
+		"dashboard_include_cache_tokens": includeCache,
 		"range": map[string]string{
 			"from": from.Format("2006-01-02"),
 			"to":   to.Format("2006-01-02"),

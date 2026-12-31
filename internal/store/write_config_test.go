@@ -209,3 +209,43 @@ func TestWriteConfig_AtomicWrite(t *testing.T) {
 		t.Fatal("config file should exist after successful write")
 	}
 }
+
+// The dashboard cache-token setting is a scalar on AppConfig, so it rides the
+// same YAML write-back as the rest of the server settings. Both states must
+// survive: an explicit false is the only way the user can turn it off, and
+// dropping it would silently re-enable cache counting on the next restart.
+func TestWriteConfig_DashboardIncludeCacheTokensRoundTrip(t *testing.T) {
+	cases := []struct {
+		name  string
+		value *bool
+	}{
+		{"explicit false", boolPtr(false)},
+		{"explicit true", boolPtr(true)},
+		{"unset (default)", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			cfg := &config.AppConfig{
+				BindAddr:                    "127.0.0.1:11510",
+				ConfigPath:                  path,
+				DashboardIncludeCacheTokens: tc.value,
+			}
+			if err := s.WriteConfig(cfg); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			loaded, err := config.Load(path)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			want := tc.value == nil || *tc.value
+			if got := loaded.DashboardCountsCacheTokens(); got != want {
+				t.Errorf("DashboardCountsCacheTokens() = %v, want %v", got, want)
+			}
+			if tc.value == nil && loaded.DashboardIncludeCacheTokens != nil {
+				t.Errorf("unset key round-tripped as %v, want nil", *loaded.DashboardIncludeCacheTokens)
+			}
+		})
+	}
+}

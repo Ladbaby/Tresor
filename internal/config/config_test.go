@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestOAuthPolicyYAMLAndJSONRoundTrip(t *testing.T) {
@@ -136,6 +138,63 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.BindAddr != "127.0.0.1:11510" || cfg.DBPath == "" {
 		t.Fatalf("defaults not applied: %#v", cfg)
+	}
+}
+
+// The cache-token display setting is tri-state in the YAML: absent means the
+// default (count cache hits), and only an explicit false hides them. An
+// existing config file that predates the setting must not silently turn the
+// cache-hit tokens off.
+func TestLoad_DashboardIncludeCacheTokens(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"absent", "bind_addr: \"\"\n", true},
+		{"explicit true", "dashboard_include_cache_tokens: true\n", true},
+		{"explicit false", "dashboard_include_cache_tokens: false\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.DashboardCountsCacheTokens(); got != tc.want {
+				t.Errorf("DashboardCountsCacheTokens() = %v, want %v", got, tc.want)
+			}
+			// The pointer must stay nil when the key was absent, so a config
+			// write-back does not plant a value the user never chose.
+			if tc.name == "absent" && cfg.DashboardIncludeCacheTokens != nil {
+				t.Errorf("absent key parsed to %v, want nil", *cfg.DashboardIncludeCacheTokens)
+			}
+		})
+	}
+}
+
+// An explicit false has to survive a YAML round-trip; omitempty on a *bool
+// drops only nil, so the written file keeps the user's choice.
+func TestDashboardIncludeCacheTokens_YAMLRoundTrip(t *testing.T) {
+	value := false
+	original := AppConfig{
+		BindAddr:                    "127.0.0.1:11510",
+		DashboardIncludeCacheTokens: &value,
+	}
+	data, err := yaml.Marshal(&original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed AppConfig
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.DashboardCountsCacheTokens() {
+		t.Errorf("round-trip lost the explicit false: %s", data)
 	}
 }
 

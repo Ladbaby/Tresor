@@ -36,6 +36,12 @@ type UsageStatsRow struct {
 	CacheRead     int64  `json:"cache_read_tokens"`
 	RequestCount  int64  `json:"request_count"`
 	CacheHitCount int64  `json:"cache_hit_count"`
+	// CacheHitRate is cache_read / (fresh input + cache_read + cache_creation),
+	// or null when the row has no cache data. Computed here rather than by the
+	// client because input_tokens may already have the cached part folded in
+	// (see StatsQuery.IncludeCacheInTotals), which makes the fraction
+	// unrecoverable from the response alone.
+	CacheHitRate *float64 `json:"cache_hit_rate"`
 }
 
 // TimeSeriesPoint is one bucket in the time-series response.
@@ -70,6 +76,8 @@ type ProviderStatsRow struct {
 	CacheRead     int64  `json:"cache_read_tokens"`
 	RequestCount  int64  `json:"request_count"`
 	CacheHitCount int64  `json:"cache_hit_count"`
+	// CacheHitRate — see UsageStatsRow.CacheHitRate.
+	CacheHitRate *float64 `json:"cache_hit_rate"`
 }
 
 // IPStatsRow is one row of the per-client-IP aggregate used by the
@@ -83,11 +91,54 @@ type IPStatsRow struct {
 	CacheRead     int64  `json:"cache_read_tokens"`
 	RequestCount  int64  `json:"request_count"`
 	CacheHitCount int64  `json:"cache_hit_count"`
+	// CacheHitRate — see UsageStatsRow.CacheHitRate.
+	CacheHitRate *float64 `json:"cache_hit_rate"`
 }
 
 // StatsQuery holds query parameters for the stats API.
 type StatsQuery struct {
 	From, To time.Time
+
+	// IncludeCacheInTotals folds the cache-read (cache hit) part of the prompt
+	// into the input/total token counts the Dashboard displays. Usage is
+	// always stored split into fresh input and cached columns; this only
+	// changes the sums returned for display, so nothing about the stored data
+	// or the cache-hit-rate denominator depends on it.
+	//
+	// Note the zero value is false (api/stats.go always sets it from the
+	// runtime config), so a caller that wants the Dashboard default — which is
+	// to include the cached part — has to ask for it explicitly.
+	IncludeCacheInTotals bool
+}
+
+// inputTokensForDisplay returns the prompt tokens the Dashboard should count
+// for a row: the stored fresh input, plus the cache-read part when the caller
+// asked for cache-inclusive totals.
+func (q StatsQuery) inputTokensForDisplay(fresh, cacheRead int64) int64 {
+	if q.IncludeCacheInTotals {
+		return fresh + cacheRead
+	}
+	return fresh
+}
+
+// cacheHitRateFor computes a row's cache-hit rate from the raw stored columns.
+// freshInput must be the un-folded input_tokens value: the rate is a property
+// of the traffic, so it must not move when the display setting folds the
+// cached part into the totals.
+//
+// Mirrors UsageBlock.CacheHitRate: cache writes were processed rather than
+// served from cache, so they belong in the denominator. nil when there is no
+// cache data at all (frontend renders "—"/"N/A" depending on capture_payloads).
+func cacheHitRateFor(freshInput, cacheRead, cacheCreation int64) *float64 {
+	if cacheRead <= 0 {
+		return nil
+	}
+	denom := freshInput + cacheRead + cacheCreation
+	if denom <= 0 {
+		return nil
+	}
+	rate := float64(cacheRead) / float64(denom)
+	return &rate
 }
 
 // bucketKey returns the canonical ISO8601-hour bucket key for a timestamp.
@@ -317,6 +368,21 @@ func (s *Store) BulkRecordIPUsageStats(entries []StatsBatchEntry) (int, error) {
 	return written, nil
 }
 
+// totalTokenExpr is the SQL expression for a row's displayed token total:
+// input plus output, plus cache_read when the caller asked for cache-inclusive
+// totals. Shared by the ORDER BY clauses so the "ordered by total tokens"
+// promise still holds when the cached part is counted.
+//
+// prefix is the table alias the columns live under ("" when unqualified, "u."
+// in the joined provider query).
+func totalTokenExpr(q StatsQuery, prefix string) string {
+	expr := "(" + "SUM(" + prefix + "input_tokens) + SUM(" + prefix + "output_tokens)"
+	if q.IncludeCacheInTotals {
+		expr += " + SUM(" + prefix + "cache_read)"
+	}
+	return expr + ")"
+}
+
 // AggregateStats returns per-(downstream, model) aggregates for the given time range,
 // ordered by total tokens (input + output) descending.
 func (s *Store) AggregateStats(q StatsQuery) ([]UsageStatsRow, error) {
@@ -333,7 +399,7 @@ func (s *Store) AggregateStats(q StatsQuery) ([]UsageStatsRow, error) {
 		FROM usage_stats
 		WHERE bucket >= ? AND bucket <= ?
 		GROUP BY downstream_id, model
-		ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC
+		ORDER BY `+totalTokenExpr(q, "")+` DESC
 	`, fromKey, toKey)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate stats: %w", err)
@@ -349,6 +415,8 @@ func (s *Store) AggregateStats(q StatsQuery) ([]UsageStatsRow, error) {
 			&r.RequestCount, &r.CacheHitCount, &r.DecodeTokens, &r.DecodeDurationNS, &r.DecodeRequestCount); err != nil {
 			return nil, err
 		}
+		r.CacheHitRate = cacheHitRateFor(r.InputTokens, r.CacheRead, r.CacheCreation)
+		r.InputTokens = q.inputTokensForDisplay(r.InputTokens, r.CacheRead)
 		r.Finalize()
 		result = append(result, r)
 	}
@@ -384,7 +452,7 @@ func (s *Store) AggregateByProvider(q StatsQuery) ([]ProviderStatsRow, error) {
 		LEFT JOIN downstreams d ON d.id = u.downstream_id
 		WHERE u.bucket >= ? AND u.bucket <= ?
 		GROUP BY u.downstream_id
-		ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC
+		ORDER BY `+totalTokenExpr(q, "u.")+` DESC
 	`, fromKey, toKey)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate by provider: %w", err)
@@ -400,6 +468,8 @@ func (s *Store) AggregateByProvider(q StatsQuery) ([]ProviderStatsRow, error) {
 			&r.RequestCount, &r.CacheHitCount, &r.DecodeTokens, &r.DecodeDurationNS, &r.DecodeRequestCount); err != nil {
 			return nil, err
 		}
+		r.CacheHitRate = cacheHitRateFor(r.InputTokens, r.CacheRead, r.CacheCreation)
+		r.InputTokens = q.inputTokensForDisplay(r.InputTokens, r.CacheRead)
 		r.Finalize()
 		result = append(result, r)
 	}
@@ -426,7 +496,7 @@ func (s *Store) AggregateByIP(q StatsQuery) ([]IPStatsRow, error) {
 		FROM ip_usage_stats
 		WHERE bucket >= ? AND bucket <= ?
 		GROUP BY client_ip
-		ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC
+		ORDER BY `+totalTokenExpr(q, "")+` DESC
 	`, fromKey, toKey)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate by ip: %w", err)
@@ -441,6 +511,8 @@ func (s *Store) AggregateByIP(q StatsQuery) ([]IPStatsRow, error) {
 			&r.RequestCount, &r.CacheHitCount); err != nil {
 			return nil, err
 		}
+		r.CacheHitRate = cacheHitRateFor(r.InputTokens, r.CacheRead, r.CacheCreation)
+		r.InputTokens = q.inputTokensForDisplay(r.InputTokens, r.CacheRead)
 		result = append(result, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -476,7 +548,8 @@ func (s *Store) TimeSeries(q StatsQuery, bucketSize string) ([]TimeSeriesPoint, 
 	query := `
 		SELECT ` + groupExpr + ` AS ts,
 		       COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(request_count), 0), COALESCE(SUM(decode_tokens), 0), COALESCE(SUM(decode_duration_ns), 0), COALESCE(SUM(decode_request_count), 0)
+		       COALESCE(SUM(cache_read), 0), COALESCE(SUM(request_count), 0),
+		       COALESCE(SUM(decode_tokens), 0), COALESCE(SUM(decode_duration_ns), 0), COALESCE(SUM(decode_request_count), 0)
 		FROM usage_stats
 		WHERE bucket >= ? AND bucket <= ?
 		GROUP BY ts
@@ -491,9 +564,11 @@ func (s *Store) TimeSeries(q StatsQuery, bucketSize string) ([]TimeSeriesPoint, 
 	result := []TimeSeriesPoint{}
 	for rows.Next() {
 		var p TimeSeriesPoint
-		if err := rows.Scan(&p.Bucket, &p.InputTokens, &p.OutputTokens, &p.RequestCount, &p.DecodeTokens, &p.DecodeDurationNS, &p.DecodeRequestCount); err != nil {
+		var cacheRead int64
+		if err := rows.Scan(&p.Bucket, &p.InputTokens, &p.OutputTokens, &cacheRead, &p.RequestCount, &p.DecodeTokens, &p.DecodeDurationNS, &p.DecodeRequestCount); err != nil {
 			return nil, err
 		}
+		p.InputTokens = q.inputTokensForDisplay(p.InputTokens, cacheRead)
 		p.Finalize()
 		result = append(result, p)
 	}
@@ -506,6 +581,11 @@ func (s *Store) TimeSeries(q StatsQuery, bucketSize string) ([]TimeSeriesPoint, 
 // TotalStats returns the grand totals + computed cache hit rate for the time range.
 // cacheHitRate is nil when no cache data exists in the range (frontend shows "N/A"
 // or "—" depending on whether capture_payloads is enabled).
+//
+// The returned input total follows q.IncludeCacheInTotals, like every other
+// stats query. The cache-hit-rate denominator is deliberately NOT affected: it
+// always counts fresh input, cache reads and cache writes, because the rate is
+// a property of the traffic rather than of how the Dashboard displays totals.
 func (s *Store) TotalStats(q StatsQuery) (input, output, requests int64, cacheHitRate *float64, err error) {
 	fromKey := bucketKey(q.From)
 	toKey := bucketKey(q.To)
@@ -524,18 +604,12 @@ func (s *Store) TotalStats(q StatsQuery) (input, output, requests int64, cacheHi
 		return 0, 0, 0, nil, fmt.Errorf("total stats: %w", err)
 	}
 
-	if totalCacheRead > 0 {
-		// rate = cache_read / (input_tokens + cache_read + cache_creation)
-		// This matches the semantics of UsageBlock.CacheHitRate: input_tokens
-		// is the non-cached portion, and cache writes are prompt tokens that
-		// had to be processed rather than served from cache.
-		denom := input + totalCacheRead + totalCacheCreation
-		if denom > 0 {
-			rate := float64(totalCacheRead) / float64(denom)
-			return input, output, requests, &rate, nil
-		}
-	}
-	return input, output, requests, nil, nil
+	// Rate is computed from the fresh input BEFORE the cached part is folded
+	// into the returned total, so changing the display setting cannot move the
+	// percentage a user reads off the same screen.
+	rate := cacheHitRateFor(input, totalCacheRead, totalCacheCreation)
+	input = q.inputTokensForDisplay(input, totalCacheRead)
+	return input, output, requests, rate, nil
 }
 
 // PurgeUsageStatsBefore deletes every usage_stats and ip_usage_stats row

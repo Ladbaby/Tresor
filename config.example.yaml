@@ -37,6 +37,11 @@ capture_payloads: true
 # Automatically retry requests when the provider LLM returns an empty response (http-200 but no content generated). Uses exponential backoff with up to 3 retries.
 retry_on_empty: false
 
+# Whether the Dashboard's token counts include the cache-hit part of the prompt.
+# Usage is always stored split into fresh and cached columns; this only changes
+# how the numbers are added up for display. Default: true (count cache hits).
+dashboard_include_cache_tokens: true
+
 # Directory for cached model icon SVGs (fetched at runtime from a public CDN).
 # If empty/unset, defaults to <db_dir>/tresor-icons (e.g. ~/.config/tresor/tresor-icons/).
 # Tilde (~) is expanded to the user's home directory.

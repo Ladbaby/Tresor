@@ -67,6 +67,14 @@ type AppConfig struct {
 	// LLM produces no content (e.g., empty choices, no text blocks).
 	RetryOnEmpty bool `yaml:"retry_on_empty,omitempty"`
 
+	// DashboardIncludeCacheTokens controls whether the Dashboard's token counts
+	// include the cached (cache-read) part of the prompt. Usage is always
+	// stored split into fresh/cached columns; this only changes how the numbers
+	// are added up for display. nil (absent from the YAML) means the default,
+	// which is to include the cached part — the same way providers bill a
+	// cache hit as prompt tokens. Only an explicit `false` hides it.
+	DashboardIncludeCacheTokens *bool `yaml:"dashboard_include_cache_tokens,omitempty"`
+
 	// legacyOAuthProviders parses the old top-level oauth_providers section for
 	// one-shot back-compat migration. It is private so it is never written
 	// back to YAML; at startup its recipes are merged into the matching
@@ -234,6 +242,15 @@ func (c *AppConfig) LegacyOAuthProviders() []OAuthProviderCfg {
 // written back to the YAML.
 func (c *AppConfig) SetLegacyOAuthProviders(entries []OAuthProviderCfg) {
 	c.legacyOAuthProviders = entries
+}
+
+// DashboardCountsCacheTokens reports whether the Dashboard's token totals
+// should include the cache-read (cache hit) part of the prompt. Absent in the
+// YAML means the default, which is to include it; only an explicit false
+// turns it off. Split into its own method so the boolean cannot be read three
+// different ways at the three call sites (API init, config write-back, stats).
+func (c *AppConfig) DashboardCountsCacheTokens() bool {
+	return c.DashboardIncludeCacheTokens == nil || *c.DashboardIncludeCacheTokens
 }
 
 // legacyOAuthProviderCfg is the shape of the old top-level oauth_providers

@@ -304,22 +304,22 @@ function iconHTMLFor(item) {
     return name ? modelIconHTML(name) : '';
 }
 
-// Cache hit rate formatted string for a single row. `captureOn` controls the
-// "N/A" fallback when payload capture is disabled; `cached` is the cache_read
-// token count, `created` the cache-write count, and `inTok` the fresh input
-// token count for the same row. Cache writes are prompt tokens that were
-// processed rather than served from cache, so they belong in the denominator —
-// same definition as the Logs tab and UsageBlock.CacheHitRate.
-function formatCacheCell(captureOn, cached, inTok, created) {
+// Cache hit rate formatted string for a single row, from the rate the server
+// computed. `captureOn` controls the "N/A" fallback when payload capture is
+// disabled; `rate` is the server's cache_hit_rate (null when the row has no
+// cache data).
+//
+// The row's input token count cannot be used to derive this locally: the
+// Dashboard's cache-token setting folds the cached part into input_tokens, so
+// a client-side fraction would double-count the cache in the denominator.
+function formatCacheCell(captureOn, rate) {
     if (!captureOn) {
         return '<span class="summary-na">N/A</span>';
     }
-    const denom = inTok + cached + (created || 0);
-    if (denom > 0 && cached > 0) {
-        const rate = (cached / denom * 100);
-        return rate.toFixed(1) + '%';
+    if (rate == null) {
+        return '0.0%';
     }
-    return '0.0%';
+    return (rate * 100).toFixed(1) + '%';
 }
 
 async function fetchPlugins() {
@@ -3787,6 +3787,12 @@ async function loadSettings() {
         if (retryEl) {
             retryEl.checked = !!cfg.retry_on_empty;
         }
+        // Populate the dashboard cache-token checkbox. Counting the cache-hit
+        // part is the daemon's default, so a missing field reads as on.
+        const dashCacheEl = document.getElementById('setting-dashboard-include-cache-tokens');
+        if (dashCacheEl) {
+            dashCacheEl.checked = cfg.dashboard_include_cache_tokens !== false;
+        }
     } catch (err) {
         statusEl.textContent = 'Failed to load settings: ' + err.message;
         statusEl.className = 'settings-status error';
@@ -3943,6 +3949,16 @@ document.getElementById('setting-capture-payloads').addEventListener('change', f
 document.getElementById('setting-retry-on-empty').addEventListener('change', function () {
     settingsStatus('Saving retry setting…');
     saveConfigField({ retry_on_empty: this.checked });
+});
+
+// Dashboard cache-token counts — saves on change. The daemon re-adds its
+// totals from the stored columns, so a silent re-fetch repaints the Dashboard
+// with the new definition instead of waiting for the next 60s poll.
+document.getElementById('setting-dashboard-include-cache-tokens').addEventListener('change', function () {
+    settingsStatus('Saving token display setting…');
+    saveConfigField({ dashboard_include_cache_tokens: this.checked }).then(function () {
+        if (dashboardActive) loadDashboard(undefined, true);
+    });
 });
 
 // Admin password — the only control that still needs an explicit action,
@@ -6205,7 +6221,7 @@ function renderDashboardModels(models, captureOn) {
         const mTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (mTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, m.cache_read_tokens || 0, inTok, m.cache_creation_tokens || 0);
+        const cacheCell = formatCacheCell(captureOn, m.cache_hit_rate);
 
         const modelName = m.model || m.downstream_id || '—';
 
@@ -6244,7 +6260,7 @@ function renderDashboardProviders(providers, captureOn) {
         const pTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (pTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok, p.cache_creation_tokens || 0);
+        const cacheCell = formatCacheCell(captureOn, p.cache_hit_rate);
 
         // Display the human-friendly Name, falling back to downstream_id
         // for orphaned rows (defensive only). Icon resolves via the Name
@@ -6289,7 +6305,7 @@ function renderDashboardIPs(ips, captureOn) {
         const pTotal = inTok + outTok;
         const pct = grandTotal > 0 ? (pTotal / grandTotal * 100) : 0;
 
-        const cacheCell = formatCacheCell(captureOn, p.cache_read_tokens || 0, inTok, p.cache_creation_tokens || 0);
+        const cacheCell = formatCacheCell(captureOn, p.cache_hit_rate);
 
         const ipLabel = p.client_ip || '—';
 

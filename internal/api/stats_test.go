@@ -120,8 +120,11 @@ func TestStats_WithData(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if resp.Total.InputTokens != 300 {
-		t.Errorf("input_tokens: got %d, want 300", resp.Total.InputTokens)
+	// The Dashboard default counts the cache-hit part of the prompt, so the
+	// anthropic row's 30 cached tokens are folded into the input total:
+	// 100 fresh + 30 cached + 200 fresh = 330.
+	if resp.Total.InputTokens != 330 {
+		t.Errorf("input_tokens: got %d, want 330", resp.Total.InputTokens)
 	}
 	if resp.Total.OutputTokens != 125 {
 		t.Errorf("output_tokens: got %d, want 125", resp.Total.OutputTokens)
@@ -319,7 +322,7 @@ func TestStats_CapturePayloadsFlagLeaked(t *testing.T) {
 	handler := router.Handler()
 
 	// Toggle the runtime flag (mirrors what the Settings tab does).
-	InitRuntimeConfig("127.0.0.1:11510", "auto", nil, "", "downstreams", "info", true, false)
+	InitRuntimeConfig("127.0.0.1:11510", "auto", nil, "", "downstreams", "info", true, false, true)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/stats?range=today", nil)
 	w := httptest.NewRecorder()
@@ -340,7 +343,7 @@ func TestStats_CapturePayloadsFlagLeaked(t *testing.T) {
 	}
 
 	// Reset for other tests
-	InitRuntimeConfig("127.0.0.1:11510", "auto", nil, "", "downstreams", "info", false, false)
+	InitRuntimeConfig("127.0.0.1:11510", "auto", nil, "", "downstreams", "info", false, false, true)
 }
 
 func TestStatsQueryBuilder_Today(t *testing.T) {

@@ -534,6 +534,18 @@
                                     <option value="about">About</option>
                                 </select>
                             </div>
+                            <p class="settings-description">
+                                Whether the Dashboard's token counts include the <strong>cache-hit</strong>
+                                part of the prompt. Usage is always stored in full either way &mdash; this only
+                                changes how the numbers are added up for display. Takes effect on the next
+                                Dashboard refresh.
+                            </p>
+                            <div class="settings-row">
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="setting-dashboard-include-cache-tokens">
+                                    Count cached tokens in Dashboard totals
+                                </label>
+                            </div>
                         </div>
                         <span id="settings-status" class="settings-status"></span>
                     </div>
@@ -616,6 +628,6 @@
     <script src="wrapper-detect.js?v=13"></script>
     <script src="content-normalise.js?v=14"></script>
     <script src="sse-reassembler.js?v=14"></script>
-    <script src="app.js?v=22"></script>
+    <script src="app.js?v=23"></script>
 </body>
 </html>

@@ -25,29 +25,35 @@ type RuntimeConfig struct {
 	LogLevel        string   `json:"log_level,omitempty"`
 	CapturePayloads bool     `json:"capture_payloads,omitempty"`
 	RetryOnEmpty    bool     `json:"retry_on_empty,omitempty"`
+	// DashboardIncludeCacheTokens controls whether the Dashboard's token counts
+	// include the cache-read part of the prompt. Defaults to true, so it is
+	// serialized unconditionally — omitempty would drop the false that the UI
+	// needs to see when the user turns it off.
+	DashboardIncludeCacheTokens bool `json:"dashboard_include_cache_tokens"`
 }
 
 // RuntimeConfigResponse is what GET /api/config returns.
 // The actual password is never sent back; we only indicate whether one is set.
 type RuntimeConfigResponse struct {
-	BindAddr         string   `json:"bind_addr"`
-	ProxyMode        string   `json:"proxy_mode"`
-	ProxyAPIKeys     []string `json:"proxy_api_keys"`
-	AdminPasswordSet bool     `json:"admin_password_set"`
-	DefaultTab       string   `json:"default_tab,omitempty"`
-	LogLevel         string   `json:"log_level,omitempty"`
-	CapturePayloads  bool     `json:"capture_payloads,omitempty"`
-	RetryOnEmpty     bool     `json:"retry_on_empty,omitempty"`
+	BindAddr                    string   `json:"bind_addr"`
+	ProxyMode                   string   `json:"proxy_mode"`
+	ProxyAPIKeys                []string `json:"proxy_api_keys"`
+	AdminPasswordSet            bool     `json:"admin_password_set"`
+	DefaultTab                  string   `json:"default_tab,omitempty"`
+	LogLevel                    string   `json:"log_level,omitempty"`
+	CapturePayloads             bool     `json:"capture_payloads,omitempty"`
+	RetryOnEmpty                bool     `json:"retry_on_empty,omitempty"`
+	DashboardIncludeCacheTokens bool     `json:"dashboard_include_cache_tokens"`
 }
 
 var (
-	runtimeCfg   = RuntimeConfig{ProxyMode: "auto"}
+	runtimeCfg   = RuntimeConfig{ProxyMode: "auto", DashboardIncludeCacheTokens: true}
 	runtimeCfgMu sync.RWMutex
 )
 
 // InitRuntimeConfig sets the initial runtime config from the YAML config so the
 // API reflects what the engine was started with.
-func InitRuntimeConfig(bindAddr string, mode string, proxyAPIKeys []string, adminPassword string, defaultTab string, logLevel string, capturePayloads bool, retryOnEmpty bool) {
+func InitRuntimeConfig(bindAddr string, mode string, proxyAPIKeys []string, adminPassword string, defaultTab string, logLevel string, capturePayloads bool, retryOnEmpty bool, dashboardIncludeCacheTokens bool) {
 	runtimeCfgMu.Lock()
 	runtimeCfg.BindAddr = bindAddr
 	runtimeCfg.ProxyMode = mode
@@ -57,6 +63,7 @@ func InitRuntimeConfig(bindAddr string, mode string, proxyAPIKeys []string, admi
 	runtimeCfg.LogLevel = logLevel
 	runtimeCfg.CapturePayloads = capturePayloads
 	runtimeCfg.RetryOnEmpty = retryOnEmpty
+	runtimeCfg.DashboardIncludeCacheTokens = dashboardIncludeCacheTokens
 	runtimeCfgMu.Unlock()
 }
 
@@ -67,14 +74,15 @@ func (r *Router) handleConfig(w http.ResponseWriter, req *http.Request) {
 		cfg := runtimeCfg
 		runtimeCfgMu.RUnlock()
 		writeJSON(w, http.StatusOK, RuntimeConfigResponse{
-			BindAddr:         cfg.BindAddr,
-			ProxyMode:        cfg.ProxyMode,
-			ProxyAPIKeys:     cfg.ProxyAPIKeys,
-			AdminPasswordSet: cfg.AdminPassword != "",
-			DefaultTab:       cfg.DefaultTab,
-			LogLevel:         cfg.LogLevel,
-			CapturePayloads:  cfg.CapturePayloads,
-			RetryOnEmpty:     cfg.RetryOnEmpty,
+			BindAddr:                    cfg.BindAddr,
+			ProxyMode:                   cfg.ProxyMode,
+			ProxyAPIKeys:                cfg.ProxyAPIKeys,
+			AdminPasswordSet:            cfg.AdminPassword != "",
+			DefaultTab:                  cfg.DefaultTab,
+			LogLevel:                    cfg.LogLevel,
+			CapturePayloads:             cfg.CapturePayloads,
+			RetryOnEmpty:                cfg.RetryOnEmpty,
+			DashboardIncludeCacheTokens: cfg.DashboardIncludeCacheTokens,
 		})
 
 	case http.MethodPut:
@@ -213,6 +221,18 @@ func (r *Router) handleConfig(w http.ResponseWriter, req *http.Request) {
 			retryVal = b
 		}
 
+		dashCacheProvided := false
+		var dashCacheVal bool
+		if v, ok := raw["dashboard_include_cache_tokens"]; ok {
+			b, isBool := v.(bool)
+			if !isBool {
+				writeError(w, http.StatusBadRequest, "dashboard_include_cache_tokens must be a boolean")
+				return
+			}
+			dashCacheProvided = true
+			dashCacheVal = b
+		}
+
 		// Start from the current runtime config so omitted fields are
 		// preserved verbatim.
 		runtimeCfgMu.RLock()
@@ -242,6 +262,9 @@ func (r *Router) handleConfig(w http.ResponseWriter, req *http.Request) {
 		}
 		if retryProvided {
 			merged.RetryOnEmpty = retryVal
+		}
+		if dashCacheProvided {
+			merged.DashboardIncludeCacheTokens = dashCacheVal
 		}
 
 		// Validate bind_addr: must be a valid "host:port" pair.
@@ -365,20 +388,30 @@ func (r *Router) handleConfig(w http.ResponseWriter, req *http.Request) {
 			r.cfg.RetryOnEmpty = merged.RetryOnEmpty
 			r.requestConfigWrite()
 		}
+		if dashCacheProvided &&
+			r.cfg.DashboardCountsCacheTokens() != merged.DashboardIncludeCacheTokens {
+			// Compare the effective value, not the pointer: an absent key means
+			// the default (true), so re-sending that default must not plant an
+			// explicit true into a config the user never touched.
+			value := merged.DashboardIncludeCacheTokens
+			r.cfg.DashboardIncludeCacheTokens = &value
+			r.requestConfigWrite()
+		}
 		if logLevelProvided && r.cfg.LogLevel != merged.LogLevel {
 			r.cfg.LogLevel = merged.LogLevel
 			r.requestConfigWrite()
 		}
 
 		writeJSON(w, http.StatusOK, RuntimeConfigResponse{
-			BindAddr:         merged.BindAddr,
-			ProxyMode:        merged.ProxyMode,
-			ProxyAPIKeys:     merged.ProxyAPIKeys,
-			AdminPasswordSet: merged.AdminPassword != "",
-			DefaultTab:       merged.DefaultTab,
-			LogLevel:         merged.LogLevel,
-			CapturePayloads:  merged.CapturePayloads,
-			RetryOnEmpty:     merged.RetryOnEmpty,
+			BindAddr:                    merged.BindAddr,
+			ProxyMode:                   merged.ProxyMode,
+			ProxyAPIKeys:                merged.ProxyAPIKeys,
+			AdminPasswordSet:            merged.AdminPassword != "",
+			DefaultTab:                  merged.DefaultTab,
+			LogLevel:                    merged.LogLevel,
+			CapturePayloads:             merged.CapturePayloads,
+			RetryOnEmpty:                merged.RetryOnEmpty,
+			DashboardIncludeCacheTokens: merged.DashboardIncludeCacheTokens,
 		})
 
 	default:
