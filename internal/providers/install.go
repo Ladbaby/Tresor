@@ -165,6 +165,13 @@ type appliedSnapshot struct {
 	// Auth is the profile's full auth declaration, kept in memory only (never
 	// serialized): it is what an update copies when the shape changed.
 	Auth *config.DownstreamAuthCfg `json:"-"`
+	// AuthShape is the publishable part of the auth declaration as last
+	// applied: every field except the user's credentials. Recording it is what
+	// lets an update notice a recipe that changed its endpoints, client id,
+	// identity headers or request encoding while keeping the same auth type,
+	// flow and dialect — a change the old type/flow/wire comparison silently
+	// ignored, leaving a provider installed with yesterday's auth block.
+	AuthShape *config.DownstreamAuthCfg `json:"auth_shape,omitempty"`
 	// Region is which of the profile's endpoint choices this install is at. It is
 	// recorded so an update compares the downstream against the endpoints the user
 	// actually installed, rather than against the profile's default — an update
@@ -201,6 +208,7 @@ func (p *Profile) snapshotOf(plugins []config.PipelineStep, regionID string) app
 		s.AuthWire = p.Provider.Auth.Wire
 		s.Auth = p.Provider.Auth.AuthConfig()
 	}
+	s.AuthShape = authShape(s.Auth)
 	if s.AuthType == "" {
 		s.AuthType = "api_key"
 	}
@@ -284,14 +292,14 @@ func (in *Installer) Install(p *Profile, opts InstallOptions) (*Result, error) {
 	}
 
 	ds := &store.Downstream{
-		ID:             id,
-		Name:           name,
-		BaseURL:        region.BaseURL,
-		ApiFormats:     append([]string{}, region.ApiFormats...),
-		FormatURLs:     cloneMap(region.FormatURLs),
-		FormatPaths:    cloneMap(region.FormatPaths),
-		IsEnabled:      true,
-		Auth:           auth,
+		ID:          id,
+		Name:        name,
+		BaseURL:     region.BaseURL,
+		ApiFormats:  append([]string{}, region.ApiFormats...),
+		FormatURLs:  cloneMap(region.FormatURLs),
+		FormatPaths: cloneMap(region.FormatPaths),
+		IsEnabled:   true,
+		Auth:        auth,
 		// Carried so the provider keeps the icon the recipe declared. Without it
 		// the daemon can only guess from the display name, and a guess cannot
 		// reach a slug like "ai302-color".
@@ -563,6 +571,11 @@ func (in *Installer) Update(downstreamID string, p *Profile, opts InstallOptions
 	if !contains(res.Applied, "quota") {
 		snap.Quota = prev.Quota
 	}
+	// Keep the shape the last install actually left behind, so a kept local edit
+	// stays recognizable as drift instead of being adopted as the recipe's.
+	if !contains(res.Applied, "auth") {
+		snap.AuthShape = prev.AuthShape
+	}
 	applied, err := store.MarshalApplied(snap)
 	if err != nil {
 		return nil, err
@@ -634,10 +647,31 @@ func applyMapField(name string, current, prev, want map[string]string, dst *map[
 	}
 }
 
-// applyAuth refreshes the publishable auth structure while preserving whatever
-// credentials are already stored. Only the type and flow are compared, because
-// they are what decides how a request is authenticated; the rest of an OAuth
-// block is copied in wholesale when the user has not replaced it.
+// authShape is the publishable part of an auth block: everything but the
+// credentials a user supplied. An absent block is the same declaration as an
+// explicit api_key one, so both normalize to that.
+func authShape(a *config.DownstreamAuthCfg) *config.DownstreamAuthCfg {
+	if a == nil {
+		return &config.DownstreamAuthCfg{Type: "api_key"}
+	}
+	shape := *a
+	shape.APIKey = ""
+	shape.ClientSecret = ""
+	if shape.Type == "" {
+		shape.Type = "api_key"
+	}
+	return &shape
+}
+
+// authShapesEqual compares two declarations by their serialized publishable
+// form: that treats a nil map and an empty one as the same declaration, which
+// struct equality would not.
+func authShapesEqual(a, b *config.DownstreamAuthCfg) bool {
+	ja, errA := json.Marshal(authShape(a))
+	jb, errB := json.Marshal(authShape(b))
+	return errA == nil && errB == nil && string(ja) == string(jb)
+}
+
 // applyAuth reconciles the stored auth block with the profile's. current is the
 // live block (which holds the user's credentials); next is the one about to be
 // written; want is the profile's shape, including the full AuthSpec.
@@ -650,8 +684,24 @@ func applyAuth(next, current *config.DownstreamAuthCfg, prev, want appliedSnapsh
 		res.Conflicts = append(res.Conflicts, fmt.Sprintf("auth method was changed locally (%q); kept it", current.Type))
 		return
 	}
-	if current.Type == want.AuthType && current.Flow == want.AuthFlow && current.Wire == want.AuthWire {
-		return // already what the profile wants
+	// A snapshot written before auth_shape existed cannot describe the shape the
+	// last install applied, so fall back to the keys it does record: the profile
+	// still applies when the method, flow or dialect changed.
+	if prev.AuthShape == nil {
+		if current.Type == want.AuthType && current.Flow == want.AuthFlow && current.Wire == want.AuthWire {
+			return // already what the profile wants
+		}
+	} else {
+		if authShapesEqual(current, want.Auth) {
+			return // already what the profile wants
+		}
+		// The user (or the API) replaced the auth block since the last install.
+		// Keep theirs and say so rather than overwriting a deliberate change.
+		if !authShapesEqual(current, prev.AuthShape) {
+			res.Kept = append(res.Kept, "auth")
+			res.Conflicts = append(res.Conflicts, "the auth block was edited locally; kept it")
+			return
+		}
 	}
 	// Structure changed in the profile. Keep the credentials the user supplied —
 	// the profile has none — and take everything else from the profile. Copying

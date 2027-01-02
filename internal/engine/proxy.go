@@ -210,6 +210,9 @@ func (e *Engine) executeSelection(cw *statusCaptureWriter, r *http.Request, resu
 	downstreamFormat := ctx.DownstreamFormat
 
 	var cancelFn context.CancelFunc
+	// One renewal per request: a token the backend rejects again after a fresh
+	// refresh is a real auth problem, not something to retry in a loop.
+	renewedToken := false
 	attemptOutcome := "error"
 	defer func() {
 		if r.Context().Err() != nil {
@@ -257,6 +260,19 @@ func (e *Engine) executeSelection(cw *statusCaptureWriter, r *http.Request, resu
 		}
 		ctx.RequestPathOverride = ""
 		cleanReq, _ := CopyRequest(r, result.body)
+		// For an OAuth downstream the credential is the account's own connected
+		// token, never anything the client sent. With proxy auth disabled
+		// validateProxyAuth returns early without stripping auth headers, so a
+		// placeholder Bearer key (every OpenAI SDK sends one) used to shadow the
+		// token — the provider received the client's dummy credential alongside
+		// its own CLI identity headers. Clearing them here, before request
+		// transformers run, keeps the existing "pipeline set an auth header"
+		// rule intact: any auth header present afterwards was set deliberately.
+		if result.ds.IsOAuth() {
+			cleanReq.Header.Del("Authorization")
+			cleanReq.Header.Del("x-api-key")
+			cleanReq.Header.Del("x-goog-api-key")
+		}
 		if err := pipeline.beginAttempt(ctx, cleanReq, attempt); err != nil {
 			e.logAndReturnError(cw, entry, start, &gatewayError{http.StatusBadGateway, "plugin initialization error", "plugin initialization error", "plugin initialization error", err})
 			return
@@ -298,6 +314,45 @@ func (e *Engine) executeSelection(cw *statusCaptureWriter, r *http.Request, resu
 			return
 		}
 		cancelFn = cancel
+
+		// A subscription backend can turn a token away before its recorded
+		// expiry (the token is revoked, the account's session was ended, or the
+		// provider simply expires it early). The reference clients answer that
+		// with ONE renewal and one replay of the same request; without it the
+		// gateway would keep resending a rejected token until the skew window
+		// elapsed, and every retry would be another rejected call on the
+		// operator's account.
+		if resp.StatusCode == http.StatusUnauthorized && result.ds.IsOAuth() && !renewedToken {
+			renewedToken = true
+			said := drainUpstreamError(resp)
+			resp.Body.Close()
+			cancel()
+			token, headers, renewErr := e.renewOAuthToken(result.ds.ID)
+			if renewErr != nil {
+				e.logAndReturnError(cw, entry, start, &gatewayError{
+					status: renewFailureStatus(renewErr), logMsg: "oauth renewal after 401 failed",
+					httpMsg: renewFailureMessage(renewErr, said), errLabel: "oauth renewal failed", cause: renewErr,
+				})
+				return
+			}
+			ctx.TargetDownstream.APIKey = token
+			ctx.ExtraHeaders = headers
+			// A translation plugin stamped the old token onto the request it
+			// produced, and forwardRequest leaves a present auth header alone.
+			// Drop it so the renewal's token is the one that gets sent.
+			replayReq := currentReq.Clone(currentReq.Context())
+			replayReq.Header.Del("Authorization")
+			replayReq.Header.Del("x-api-key")
+			replayReq.Header.Del("x-goog-api-key")
+			resp, cancel, err = e.forwardRequest(replayReq, currentBody, ctx)
+			if err != nil {
+				cancel()
+				e.logAndReturnError(cw, entry, start, &gatewayError{http.StatusBadGateway, "forward error", fmt.Sprintf("upstream error: %v", err), "upstream error", err})
+				return
+			}
+			cancelFn = cancel
+		}
+
 		upstreamContentType := resp.Header.Get("Content-Type")
 		ctx.observeResponse(resp, isEventStream(upstreamContentType) || (ctx.execution().Requested == "sse" && resp.StatusCode >= 200 && resp.StatusCode < 300))
 		if err := pipeline.responseHeaders(resp, ctx); err != nil {

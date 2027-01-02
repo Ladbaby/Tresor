@@ -307,6 +307,7 @@ type AuthSpec struct {
 	DeviceTokenURL         string `json:"device_token_url,omitempty"`
 	DeviceVerifyURL        string `json:"device_verify_url,omitempty"`
 	DeviceExchangeRedirect string `json:"device_redirect_uri,omitempty"`
+	DeviceRequestFormat    string `json:"device_request_format,omitempty"`
 
 	Scopes               string                        `json:"scopes,omitempty"`
 	ExtraAuthParams      map[string]string             `json:"extra_authorize_params,omitempty"`
@@ -614,6 +615,9 @@ func (p *Profile) Validate() error {
 			if a.DeviceAuthURL == "" || a.DeviceTokenURL == "" {
 				return fmt.Errorf("provider profile %s: device flow needs device_auth_url and device_token_url", p.ID)
 			}
+			if a.DeviceRequestFormat != "" && a.DeviceRequestFormat != "json" && a.DeviceRequestFormat != "form" {
+				return fmt.Errorf("provider profile %s: device_request_format %q must be \"json\" or \"form\"", p.ID, a.DeviceRequestFormat)
+			}
 		default:
 			return fmt.Errorf("provider profile %s: oauth flow %q must be auth_code or device", p.ID, a.Flow)
 		}
@@ -673,6 +677,7 @@ func (a *AuthSpec) AuthConfig() *config.DownstreamAuthCfg {
 		DeviceTokenURL:         a.DeviceTokenURL,
 		DeviceVerifyURL:        a.DeviceVerifyURL,
 		DeviceExchangeRedirect: a.DeviceExchangeRedirect,
+		DeviceRequestFormat:    a.DeviceRequestFormat,
 		Scopes:                 a.Scopes,
 		ExtraAuthParams:        a.ExtraAuthParams,
 		ExtraHeaders:           a.ExtraHeaders,

@@ -40,7 +40,7 @@ func (e *Engine) forwardRequest(original *http.Request, body []byte, ctx *Pipeli
 	outBody := body
 	var wirePrepared wire.Prepared
 	if ctx.Wire != nil {
-		wirePrepared = ctx.Wire.PrepareRequest(wire.Request{Original: original, Body: body})
+		wirePrepared = ctx.Wire.PrepareRequest(wire.Request{Original: original, Body: body, Format: ctx.DownstreamFormat})
 		// A dialect that failed to shape the request must stop the attempt. Forwarding
 		// the unshaped body would send the provider a request without its identity,
 		// storage opt-out, or correlation id — a silent fingerprint drift, and for a

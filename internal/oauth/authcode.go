@@ -131,9 +131,18 @@ func (m *Manager) failPending(pl *pendingLogin, reason string) {
 // postToken POSTs form-encoded data to the provider's token endpoint and
 // parses the response. Confidential clients authenticate with HTTP Basic.
 func (m *Manager) postToken(p *Provider, form url.Values) (*tokenResponse, error) {
+	return m.postTokenAt(p, p.TokenURL, form)
+}
+
+// postTokenAt is postToken against an explicit endpoint. The endpoint must
+// already be validated by Normalize (token_url or device_token_url).
+func (m *Manager) postTokenAt(p *Provider, endpoint string, form url.Values) (*tokenResponse, error) {
+	if endpoint == "" {
+		return nil, fmt.Errorf("oauth: no token endpoint is configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.TokenURL, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}

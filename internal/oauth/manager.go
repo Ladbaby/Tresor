@@ -75,13 +75,15 @@ type pendingLogin struct {
 	CodeVerifier string
 
 	// device flow
-	UserCode       string
-	DeviceCode     string
-	DeviceAuthID   string
-	AuthorizedCode string
-	PollVerifier   string
-	DevicePollURL  string // empty = standard RFC 8628 via TokenURL
-	pollCancel     context.CancelFunc
+	UserCode        string
+	DeviceCode      string
+	DeviceAuthID    string
+	VerificationURL string        // response-supplied page, already host-checked when set
+	ExpiresIn       time.Duration // device code lifetime from the auth response, 0 when unstated
+	AuthorizedCode  string
+	PollVerifier    string
+	DevicePollURL   string // empty = standard RFC 8628 via TokenURL
+	pollCancel      context.CancelFunc
 }
 
 func NewManager(s *store.Store, mode proxy.Mode) *Manager {
@@ -326,9 +328,13 @@ func (m *Manager) StartLogin(downstreamID string) (LoginInfo, error) {
 	m.pendingMu.Lock()
 	m.pendingByKey[downstreamID] = pl
 	m.pendingMu.Unlock()
+	verificationURL := pl.VerificationURL
+	if verificationURL == "" {
+		verificationURL = p.DeviceVerifyURL
+	}
 	return LoginInfo{
 		Status:          "pending",
-		VerificationURL: p.DeviceVerifyURL,
+		VerificationURL: verificationURL,
 		UserCode:        pl.UserCode,
 	}, nil
 }

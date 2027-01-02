@@ -12,6 +12,16 @@ import (
 	"tresor/internal/store"
 )
 
+// resolveOptions tune one token resolution.
+//
+// forceRefresh makes the call treat the stored token as spent regardless of its
+// expiry. That is how a provider's 401 is answered: several subscription
+// backends turn a token away before expires_at, so the only way to learn the
+// token is still good is to try, and the only remedy is to renew once. A
+// renewal is still done at most once per call, so a token the provider rejects
+// outright cannot loop.
+type resolveOptions struct{ forceRefresh bool }
+
 // ResolveValidToken returns a currently-valid access token for a
 // downstream's OAuth connection, refreshing it when close to expiry.
 //
@@ -21,6 +31,18 @@ import (
 //
 // extraHeaders are the provider's static extra headers (e.g. originator).
 func (m *Manager) ResolveValidToken(downstreamID string) (string, map[string]string, error) {
+	return m.resolveToken(downstreamID, resolveOptions{})
+}
+
+// RenewToken forces one refresh of the stored credential and returns the new
+// access token. It is called after a provider rejects the current token with a
+// 401, which is how a backend that expires its tokens ahead of expires_at (or
+// revoked one early) is recovered without asking the user to sign in again.
+func (m *Manager) RenewToken(downstreamID string) (string, map[string]string, error) {
+	return m.resolveToken(downstreamID, resolveOptions{forceRefresh: true})
+}
+
+func (m *Manager) resolveToken(downstreamID string, opts resolveOptions) (string, map[string]string, error) {
 	t, err := m.store.GetOAuthToken(downstreamID)
 	if err != nil {
 		return "", nil, err
@@ -59,9 +81,12 @@ func (m *Manager) ResolveValidToken(downstreamID string) (string, map[string]str
 		return "", nil, ErrNotConnected
 	}
 
-	// Fast path: still valid
-	if exp := tokenExpiry(t.AccessToken, t.ExpiresAt); (exp.IsZero() && !p.RefreshOnUnknownExpiry) || (!exp.IsZero() && time.Now().Add(time.Duration(p.skew())*time.Second).Before(exp)) {
-		return t.AccessToken, finalizeOAuthHeaders(tokenHeaders, t.AccessToken, p), nil
+	// Fast path: still valid. Skipped when a forced renewal was asked for — the
+	// token's expiry says nothing about whether the provider still accepts it.
+	if !opts.forceRefresh {
+		if exp := tokenExpiry(t.AccessToken, t.ExpiresAt); (exp.IsZero() && !p.RefreshOnUnknownExpiry) || (!exp.IsZero() && time.Now().Add(time.Duration(p.skew())*time.Second).Before(exp)) {
+			return t.AccessToken, finalizeOAuthHeaders(tokenHeaders, t.AccessToken, p), nil
+		}
 	}
 
 	// Needs a refresh
@@ -75,8 +100,14 @@ func (m *Manager) ResolveValidToken(downstreamID string) (string, map[string]str
 		return "", nil, err
 	}
 	if t2 != nil && !t2.NeedsLogin {
-		if exp := tokenExpiry(t2.AccessToken, t2.ExpiresAt); (exp.IsZero() && !p.RefreshOnUnknownExpiry) || (!exp.IsZero() && time.Now().Add(time.Duration(p.skew())*time.Second).Before(exp)) {
-			return t2.AccessToken, finalizeOAuthHeaders(tokenHeaders, t2.AccessToken, p), nil
+		// A concurrent request may have renewed the very token we were asked to
+		// renew: compare token strings, not expiry, so a forced renewal that
+		// already happened is reused instead of burning a second refresh.
+		renewed := t2.AccessToken != t.AccessToken
+		if !opts.forceRefresh || renewed {
+			if exp := tokenExpiry(t2.AccessToken, t2.ExpiresAt); (exp.IsZero() && !p.RefreshOnUnknownExpiry) || (!exp.IsZero() && time.Now().Add(time.Duration(p.skew())*time.Second).Before(exp)) {
+				return t2.AccessToken, finalizeOAuthHeaders(tokenHeaders, t2.AccessToken, p), nil
+			}
 		}
 		t = t2
 	}
@@ -156,14 +187,23 @@ func finalizeOAuthHeaders(operatorHeaders map[string]string, accessToken string,
 }
 
 // refreshToken performs a grant_type=refresh_token exchange.
+//
+// A device-flow provider has no token_url of its own: its token endpoint is the
+// one it polls (device_token_url), and requiring token_url as well was a hidden
+// requirement that only surfaced at refresh time, long after a login looked
+// successful.
 func (m *Manager) refreshToken(p *Provider, t *store.OAuthToken) (*tokenResponse, error) {
+	endpoint := p.TokenURL
+	if endpoint == "" && p.Flow == FlowDevice {
+		endpoint = p.DeviceTokenURL
+	}
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", t.RefreshToken)
 	if p.ClientID != "" {
 		form.Set("client_id", p.ClientID)
 	}
-	return m.postToken(p, form)
+	return m.postTokenAt(p, endpoint, form)
 }
 
 // definitiveRefreshErrors are error substrings (lowercased) that indicate the

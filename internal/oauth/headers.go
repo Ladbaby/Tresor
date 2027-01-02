@@ -113,6 +113,8 @@ func renderTemplate(tmpl string) (string, error) {
 		"{os}", osName,
 		"{arch}", arch,
 		"{os_release}", release,
+		"{client_os}", clientOSName(osName),
+		"{client_arch}", clientArchName(arch),
 	)
 	out := replacer.Replace(tmpl)
 	if strings.ContainsAny(out, "{}") {
@@ -241,4 +243,23 @@ func claimString(v any) (string, bool) {
 		return "", false // never allow header injection from token contents
 	}
 	return s, true
+}
+
+// clientOSName and clientArchName spell a host the way CLI reference clients
+// print it: darwin is macos, arm64/amd64 are aarch64/x86_64.
+func clientOSName(goos string) string {
+	if goos == "darwin" {
+		return "macos"
+	}
+	return goos
+}
+
+func clientArchName(goarch string) string {
+	switch goarch {
+	case "arm64":
+		return "aarch64"
+	case "amd64":
+		return "x86_64"
+	}
+	return goarch
 }

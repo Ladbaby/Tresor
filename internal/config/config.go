@@ -163,6 +163,13 @@ type DownstreamCfg struct {
 	ApiFormat string `yaml:"api_format,omitempty"`
 }
 
+// Device request encodings. JSON is the custom shape OpenAI's device flow
+// expects; form is the standard RFC 8628 application/x-www-form-urlencoded body.
+const (
+	DeviceRequestFormatJSON = "json"
+	DeviceRequestFormatForm = "form"
+)
+
 // DownstreamAuthCfg is the per-downstream authentication configuration. It
 // unifies the old separate api_key field and the old top-level oauth_providers
 // recipe into one nested object so every auth field is editable in the web UI
@@ -200,6 +207,11 @@ type DownstreamAuthCfg struct {
 	DeviceTokenURL         string `yaml:"device_token_url,omitempty" json:"device_token_url,omitempty"`       // poll for the authorization grant
 	DeviceVerifyURL        string `yaml:"device_verify_url,omitempty" json:"device_verify_url,omitempty"`     // the URL the user visits to enter the code
 	DeviceExchangeRedirect string `yaml:"device_redirect_uri,omitempty" json:"device_redirect_uri,omitempty"` // optional redirect_uri sent when exchanging the device authorization code
+	// DeviceRequestFormat selects how the device authorization and poll
+	// requests are encoded: "json" (the default, used by ChatGPT's custom
+	// endpoints) or "form" (RFC 8628 application/x-www-form-urlencoded, used by
+	// standard providers such as xAI). Both expect JSON replies.
+	DeviceRequestFormat string `yaml:"device_request_format,omitempty" json:"device_request_format,omitempty"`
 
 	// oauth — common
 	ClientID        string            `yaml:"client_id,omitempty" json:"client_id,omitempty"`                           // optional for public clients
@@ -271,6 +283,7 @@ type OAuthProviderCfg struct {
 	DeviceTokenURL         string `yaml:"device_token_url,omitempty"`
 	DeviceVerifyURL        string `yaml:"device_verify_url,omitempty"`
 	DeviceExchangeRedirect string `yaml:"device_redirect_uri,omitempty"`
+	DeviceRequestFormat    string `yaml:"device_request_format,omitempty"`
 
 	// Common
 	ClientID        string            `yaml:"client_id,omitempty"`
@@ -297,6 +310,7 @@ func (p OAuthProviderCfg) ToAuthCfg() *DownstreamAuthCfg {
 		DeviceTokenURL:         p.DeviceTokenURL,
 		DeviceVerifyURL:        p.DeviceVerifyURL,
 		DeviceExchangeRedirect: p.DeviceExchangeRedirect,
+		DeviceRequestFormat:    p.DeviceRequestFormat,
 		ClientID:               p.ClientID,
 		Scopes:                 p.Scopes,
 		RefreshSkewSecs:        p.RefreshSkewSecs,

@@ -36,6 +36,9 @@ type Request struct {
 	// Body is the final outbound body, after format translation and pipeline
 	// transforms.
 	Body []byte
+	// Format is the downstream API format this request was translated into.
+	// A dialect that shapes only one endpoint (Responses, say) needs it.
+	Format string
 }
 
 // Prepared is the adapter's output: a possibly reshaped body plus a hook that

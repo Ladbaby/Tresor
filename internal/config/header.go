@@ -27,7 +27,13 @@ const (
 // TemplateVars are the only variables a template may reference. The set is
 // closed on purpose: templates are data served by a catalog, so they must not be
 // able to read the environment or evaluate expressions.
-var TemplateVars = []string{"os", "os_release", "arch"}
+//
+// "os" and "arch" are Go's names (linux, darwin, windows; amd64, arm64). Many
+// reference clients print a different spelling in their User-Agent (macos,
+// windows, aarch64, x86_64), so "client_os" and "client_arch" carry that
+// conventional spelling. Keeping both lets a recipe state either without the
+// code guessing which one a provider expects.
+var TemplateVars = []string{"os", "os_release", "arch", "client_os", "client_arch"}
 
 // HeaderValue is one entry of a downstream's extra_headers map.
 //

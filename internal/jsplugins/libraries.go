@@ -51,6 +51,14 @@ var capabilityFeatures = []string{
 	// against, and a recipe carrying a quota declaration must not install on a
 	// build that would silently drop it.
 	"quota",
+	// The same bar for the rest of what a recipe can declare. device-form marks
+	// an auth block whose `device_request_format` the build honours (otherwise
+	// the field is unknown to the parser and the recipe fails with a raw
+	// "unknown field" message), and client-platform marks the `{client_os}` /
+	// `{client_arch}` header template variables (otherwise a template naming
+	// them is refused when the header is resolved at request time).
+	"oauth.device-form.v1",
+	"headers.client-platform.v1",
 }
 
 // gatedFeature reports the manifest feature a module requires. The second result

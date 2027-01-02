@@ -1348,6 +1348,17 @@ function renderOAuthEditor(auth) {
         rows.push(oauthFieldRow('device_token_url', 'Device Token URL', auth.device_token_url, 'https://provider/oauth/token', 'url'));
         rows.push(oauthFieldRow('device_verify_url', 'Verify URL', auth.device_verify_url, 'https://provider/activate', 'url'));
         rows.push(oauthFieldRow('device_redirect_uri', 'Device Redirect URI', auth.device_redirect_uri, 'optional', 'url'));
+        // RFC 8628 standard providers expect form-encoded device requests;
+        // ChatGPT's custom endpoints expect JSON (the default).
+        const drf = auth.device_request_format || 'json';
+        rows.push(`
+        <div class="oauth-field-row">
+            <label class="oauth-field-label">Device request format</label>
+            <select class="oauth-field" data-oauth-field="device_request_format">
+                <option value="json"${drf === 'json' ? ' selected' : ''}>JSON (ChatGPT-style)</option>
+                <option value="form"${drf === 'form' ? ' selected' : ''}>Form (RFC 8628)</option>
+            </select>
+        </div>`);
         // Token URL is where the device flow exchanges its authorization code
         // (e.g. ChatGPT/Codex). It is distinct from the device token URL above
         // and is required when the poll returns a code to exchange.

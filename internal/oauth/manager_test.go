@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -1332,4 +1334,361 @@ func mmm(base map[string]config.HeaderValue, kv ...any) map[string]config.Header
 		out[kv[i].(string)] = kv[i+1].(config.HeaderValue)
 	}
 	return out
+}
+
+// TestDeviceFlow_FormEncoded locks in RFC 8628 form encoding for providers
+// whose device endpoints reject JSON (xAI returns 415 for a JSON body). Both
+// the device-authorization request and the poll must arrive form-encoded, and
+// the token response may carry a refresh token that is stored.
+func TestDeviceFlow_FormEncoded(t *testing.T) {
+	s, m := newTestStoreAndManager(t)
+	ds := mustDownstream(t, s)
+
+	var mu sync.Mutex
+	polls := 0
+	seenAuth := ""
+	seenPoll := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse form: %v", err)
+		}
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+			t.Errorf("content-type = %q, want form", ct)
+		}
+		if r.URL.Path == "/auth" {
+			seenAuth = r.PostForm.Encode()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"device_code":      "dev-code",
+				"user_code":        "ABCD-EFGH",
+				"verification_uri": "https://accounts.example/device",
+				"expires_in":       1800,
+				"interval":         1,
+			})
+			return
+		}
+		mu.Lock()
+		polls++
+		p := polls
+		mu.Unlock()
+		seenPoll = r.PostForm.Encode()
+		w.Header().Set("Content-Type", "application/json")
+		if p == 1 {
+			json.NewEncoder(w).Encode(map[string]string{"error": "authorization_pending"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "form-tok",
+			"refresh_token": "form-rt",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+
+	bindOAuth(t, s, ds, &config.DownstreamAuthCfg{
+		Type:                "oauth",
+		Flow:                FlowDevice,
+		DeviceAuthURL:       server.URL + "/auth",
+		DeviceTokenURL:      server.URL + "/poll",
+		DeviceVerifyURL:     "https://auth.openai.com/codex/device",
+		DeviceRequestFormat: config.DeviceRequestFormatForm,
+		ClientID:            "client-1",
+		Scopes:              "openid grok-cli:access",
+	})
+
+	info, err := m.StartLogin(ds.ID)
+	if err != nil {
+		t.Fatalf("start device login: %v", err)
+	}
+	if info.UserCode != "ABCD-EFGH" || info.VerificationURL != "https://accounts.example/device" {
+		t.Fatalf("login info: %+v", info)
+	}
+	if !strings.Contains(seenAuth, "client_id=client-1") || !strings.Contains(seenAuth, "scope=openid") {
+		t.Fatalf("device auth body did not carry client fields: %q", seenAuth)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _ := m.Status(ds.ID)
+		if st.Connected {
+			break
+		}
+		if st.Status == "failed" {
+			t.Fatalf("login failed: %s", st.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for form device login")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(seenPoll, "grant_type=urn") || !strings.Contains(seenPoll, "device_code=dev-code") || !strings.Contains(seenPoll, "client_id=client-1") {
+		t.Fatalf("poll body missing RFC 8628 fields: %q", seenPoll)
+	}
+	tok, err := s.GetOAuthToken(ds.ID)
+	if err != nil || tok == nil || tok.AccessToken != "form-tok" || tok.RefreshToken != "form-rt" {
+		t.Fatalf("device token: %+v err=%v", tok, err)
+	}
+}
+
+// TestDeviceFlow_JSONIsDefault guards ChatGPT's custom JSON device flow from
+// the form support: an unspecified device_request_format must still send JSON.
+func TestDeviceFlow_JSONIsDefault(t *testing.T) {
+	s, m := newTestStoreAndManager(t)
+	ds := mustDownstream(t, s)
+
+	var seen string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Get("Content-Type")
+		if r.URL.Path == "/auth" {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"device_auth_id": "da-1",
+				"user_code":      "ABCD-EFGH",
+				"interval":       1,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "tok", "expires_in": 3600})
+	}))
+	defer server.Close()
+
+	bindOAuth(t, s, ds, &config.DownstreamAuthCfg{
+		Type:            "oauth",
+		Flow:            FlowDevice,
+		DeviceAuthURL:   server.URL + "/auth",
+		DeviceTokenURL:  server.URL + "/poll",
+		DeviceVerifyURL: "https://auth.example/device",
+	})
+	if _, err := m.StartLogin(ds.ID); err != nil {
+		t.Fatalf("start device login: %v", err)
+	}
+	if seen != "application/json" {
+		t.Fatalf("default device content-type = %q, want application/json", seen)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _ := m.Status(ds.ID)
+		if st.Connected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestResolveHeaderValues_ClientSpelling pins the rendered values a recipe
+// relies on for a reference client's User-Agent.
+func TestResolveHeaderValues_ClientSpelling(t *testing.T) {
+	got, err := ResolveHeaderValues(map[string]config.HeaderValue{
+		"User-Agent": {Template: "grok-shell/1.0.41 ({client_os}; {client_arch})"},
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	ua := got["User-Agent"]
+	if !strings.HasPrefix(ua, "grok-shell/1.0.41 (") || !strings.Contains(ua, "; ") {
+		t.Fatalf("User-Agent not rendered: %q", ua)
+	}
+	if strings.Contains(ua, "{") {
+		t.Fatalf("unresolved variable: %q", ua)
+	}
+}
+
+// TestRefreshDeviceFlowUsesDeviceTokenURL locks in that a device-flow provider
+// refreshes at its device_token_url. Before, refresh always posted to token_url,
+// which a pure RFC 8628 provider never sets — so a login that worked would fail
+// at the first expiry with "unsupported protocol scheme".
+func TestRefreshDeviceFlowUsesDeviceTokenURL(t *testing.T) {
+	s, m := newTestStoreAndManager(t)
+	ds := mustDownstream(t, s)
+
+	var gotPath string
+	var form url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		form, _ = url.ParseQuery(string(body))
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "fresh-tok",
+			"refresh_token": "rt-2",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+
+	bindOAuth(t, s, ds, &config.DownstreamAuthCfg{
+		Type:            "oauth",
+		Flow:            FlowDevice,
+		ClientID:        "client-1",
+		DeviceAuthURL:   server.URL + "/device/code",
+		DeviceTokenURL:  server.URL + "/token",
+		DeviceVerifyURL: "https://example.com/activate",
+	})
+	if err := s.SaveOAuthToken(&store.OAuthToken{
+		DownstreamID: ds.ID,
+		Provider:     "p",
+		Flow:         FlowDevice,
+		AccessToken:  "expired-tok",
+		RefreshToken: "rt-1",
+		ExpiresAt:    time.Now().Add(-time.Minute).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, _, err := m.ResolveValidToken(ds.ID)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if gotPath != "/token" {
+		t.Fatalf("refresh posted to %q, want /token", gotPath)
+	}
+	if form.Get("grant_type") != "refresh_token" || form.Get("client_id") != "client-1" || form.Get("refresh_token") != "rt-1" {
+		t.Fatalf("unexpected refresh form: %v", form)
+	}
+	if tok != "fresh-tok" {
+		t.Fatalf("token = %q", tok)
+	}
+}
+
+// TestRenewTokenForcesRefreshEvenWhenNotExpired verifies the forced renewal a
+// 401 is answered with: the token's expiry says nothing about whether the
+// provider still accepts it, so RenewToken must refresh a token that looks
+// valid. A second caller must reuse the renewal instead of burning another
+// refresh token.
+func TestRenewTokenForcesRefreshEvenWhenNotExpired(t *testing.T) {
+	s, m := newTestStoreAndManager(t)
+	ds := mustDownstream(t, s)
+
+	var refreshes int
+	mu := sync.Mutex{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		refreshes++
+		n := refreshes
+		mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  fmt.Sprintf("renewed-%d", n),
+			"refresh_token": "rt-next",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+
+	bindOAuth(t, s, ds, authCodeAuth(server.URL))
+	if err := s.SaveOAuthToken(&store.OAuthToken{
+		DownstreamID: ds.ID,
+		Provider:     "p",
+		Flow:         FlowAuthCode,
+		AccessToken:  "looks-valid",
+		RefreshToken: "rt-1",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plain resolution keeps returning the stored token: it has not expired.
+	if tok, _, err := m.ResolveValidToken(ds.ID); err != nil || tok != "looks-valid" {
+		t.Fatalf("resolve before renewal = %q err=%v", tok, err)
+	}
+
+	tok, _, err := m.RenewToken(ds.ID)
+	if err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	if tok != "renewed-1" {
+		t.Fatalf("renewed token = %q", tok)
+	}
+
+	// A separate, later forced renewal is a new request's answer to a new 401:
+	// it refreshes again rather than reusing a token the provider may have
+	// rejected in turn.
+	if second, _, err := m.RenewToken(ds.ID); err != nil || second != "renewed-2" {
+		t.Fatalf("second renew = %q err=%v", second, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refreshes != 2 {
+		t.Fatalf("expected two refreshes, got %d", refreshes)
+	}
+}
+
+// TestRenewTokenSingleFlight covers two concurrent requests that both saw the
+// same 401: only the first spends the refresh, the other reuses the fresh
+// token. Rotating refresh tokens make a double refresh actively harmful — the
+// second would present a token the first already consumed.
+func TestRenewTokenSingleFlight(t *testing.T) {
+	s, m := newTestStoreAndManager(t)
+	ds := mustDownstream(t, s)
+
+	var mu sync.Mutex
+	refreshes := 0
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		refreshes++
+		n := refreshes
+		mu.Unlock()
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "renewed",
+			"refresh_token": "rt-next",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+
+	bindOAuth(t, s, ds, authCodeAuth(server.URL))
+	if err := s.SaveOAuthToken(&store.OAuthToken{
+		DownstreamID: ds.ID,
+		Provider:     "p",
+		Flow:         FlowAuthCode,
+		AccessToken:  "old",
+		RefreshToken: "rt-1",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		token string
+		err   error
+	}
+	first := make(chan result, 1)
+	go func() {
+		tok, _, err := m.RenewToken(ds.ID)
+		first <- result{tok, err}
+	}()
+	<-started
+
+	second := make(chan result, 1)
+	go func() {
+		tok, _, err := m.RenewToken(ds.ID)
+		second <- result{tok, err}
+	}()
+	// Give the second caller time to read the old token row and block on the
+	// refresh lock before the first finishes.
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	for _, ch := range []chan result{first, second} {
+		r := <-ch
+		if r.err != nil {
+			t.Fatalf("renew: %v", r.err)
+		}
+		if r.token != "renewed" {
+			t.Fatalf("token = %q, want renewed", r.token)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("expected one refresh for two concurrent renewals, got %d", refreshes)
+	}
 }

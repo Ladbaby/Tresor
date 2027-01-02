@@ -50,6 +50,13 @@ func (a *dialectAdapter) PrepareRequest(r wire.Request) wire.Prepared {
 		"body":    body,
 		"request": requestHeaders(r.Original),
 	}
+	// The request's own path and the downstream format let a dialect shape only
+	// the endpoint that needs it (a Responses-only header, say) without guessing
+	// from the body. Both are provider-agnostic facts the host already holds.
+	if r.Original != nil && r.Original.URL != nil {
+		input["path"] = r.Original.URL.Path
+	}
+	input["format"] = r.Format
 	result, err := instance.Invoke("wirePrepare", input)
 	if err != nil {
 		return wire.Prepared{Err: fmt.Errorf("wire %s: %w", a.decl.Name, err)}

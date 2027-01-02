@@ -210,3 +210,161 @@ func TestEngine_APIKeyDownstreamUnaffectedByTokenManager(t *testing.T) {
 		t.Errorf("expected Bearer sk-secret, got %q", gotAuth)
 	}
 }
+
+// renewingTokenManager is a fakeTokenManager that also implements the renewal
+// path the engine uses after a provider rejects the current token with a 401.
+type renewingTokenManager struct {
+	fakeTokenManager
+	renewed      string
+	renewedExtra map[string]string
+	renewErr     error
+	renews       int
+	renewsMu     sync.Mutex
+}
+
+func (f *renewingTokenManager) RenewToken(downstreamID string) (string, map[string]string, error) {
+	f.renewsMu.Lock()
+	f.renews++
+	f.renewsMu.Unlock()
+	if f.renewErr != nil {
+		return "", nil, f.renewErr
+	}
+	return f.renewed, f.renewedExtra, nil
+}
+
+// TestEngine_OAuthIgnoresClientAuthorizationHeader locks in the account-safety
+// fix: a client that sends its own placeholder Bearer key (every OpenAI SDK
+// does) must not shadow the downstream's OAuth token. With proxy auth disabled
+// the client header used to be copied through, so the provider received
+// "Bearer <client dummy>" alongside its own CLI identity headers.
+func TestEngine_OAuthIgnoresClientAuthorizationHeader(t *testing.T) {
+	s := newTestStore(t)
+
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"hi"}}]}`)
+	}))
+	defer ts.Close()
+
+	addDownstream(t, s, "ds1", "ds1", ts.URL, "", "openai")
+	if err := s.SetDownstreamAuth("ds1", &config.DownstreamAuthCfg{Type: "oauth"}); err != nil {
+		t.Fatalf("set auth: %v", err)
+	}
+	addOutputModelIDs(t, s, "ds1", "gpt-4o")
+
+	eng := New(s)
+	defer eng.Stop()
+	eng.SetRegistry(&mockRegistryImpl{})
+	eng.SetTokenManager(&fakeTokenManager{token: "OAUTH-TOKEN-XYZ"})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-client-placeholder")
+	w := httptest.NewRecorder()
+	eng.HandleProxy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body=%q)", w.Code, w.Body.String())
+	}
+	if gotAuth != "Bearer OAUTH-TOKEN-XYZ" {
+		t.Fatalf("expected the OAuth token upstream, got %q", gotAuth)
+	}
+}
+
+// TestEngine_OAuth401RenewsAndReplaysOnce verifies the reference clients'
+// recovery: a 401 on a token that has not reached its recorded expiry is
+// answered by renewing once and replaying the request, not by handing the
+// client a 401 while every later request keeps resending the rejected token.
+func TestEngine_OAuth401RenewsAndReplaysOnce(t *testing.T) {
+	s := newTestStore(t)
+
+	var mu sync.Mutex
+	var auths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		n := len(auths)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"Invalid or expired credentials"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"hi"}}]}`)
+	}))
+	defer ts.Close()
+
+	addDownstream(t, s, "ds1", "ds1", ts.URL, "", "openai")
+	if err := s.SetDownstreamAuth("ds1", &config.DownstreamAuthCfg{Type: "oauth"}); err != nil {
+		t.Fatalf("set auth: %v", err)
+	}
+	addOutputModelIDs(t, s, "ds1", "gpt-4o")
+
+	fm := &renewingTokenManager{
+		fakeTokenManager: fakeTokenManager{token: "OLD-TOKEN"},
+		renewed:          "NEW-TOKEN",
+	}
+	eng := New(s)
+	defer eng.Stop()
+	eng.SetRegistry(&mockRegistryImpl{})
+	eng.SetTokenManager(fm)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	eng.HandleProxy(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 after renewal, got %d (body=%q)", w.Code, w.Body.String())
+	}
+	if fm.renews != 1 {
+		t.Fatalf("expected exactly one renewal, got %d", fm.renews)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) != 2 || auths[0] != "Bearer OLD-TOKEN" || auths[1] != "Bearer NEW-TOKEN" {
+		t.Fatalf("expected the request replayed with the renewed token, got %v", auths)
+	}
+}
+
+// TestEngine_OAuth401DoesNotRenewTwice verifies the single-renewal bound: a
+// token the provider rejects again after a fresh refresh is a real auth
+// problem, and looping would turn one rejection into many on the account.
+func TestEngine_OAuth401DoesNotRenewTwice(t *testing.T) {
+	s := newTestStore(t)
+
+	var calls int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":"Invalid or expired credentials"}`)
+	}))
+	defer ts.Close()
+
+	addDownstream(t, s, "ds1", "ds1", ts.URL, "", "openai")
+	if err := s.SetDownstreamAuth("ds1", &config.DownstreamAuthCfg{Type: "oauth"}); err != nil {
+		t.Fatalf("set auth: %v", err)
+	}
+	addOutputModelIDs(t, s, "ds1", "gpt-4o")
+
+	fm := &renewingTokenManager{
+		fakeTokenManager: fakeTokenManager{token: "OLD-TOKEN"},
+		renewed:          "STILL-REJECTED",
+	}
+	eng := New(s)
+	defer eng.Stop()
+	eng.SetRegistry(&mockRegistryImpl{})
+	eng.SetTokenManager(fm)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	eng.HandleProxy(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected the provider's 401 to surface, got %d", w.Code)
+	}
+	if fm.renews != 1 || calls != 2 {
+		t.Fatalf("expected one renewal and two attempts, got renews=%d calls=%d", fm.renews, calls)
+	}
+}

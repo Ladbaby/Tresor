@@ -54,6 +54,7 @@ type Provider struct {
 	DeviceTokenURL         string
 	DeviceVerifyURL        string
 	DeviceExchangeRedirect string
+	DeviceRequestFormat    string
 
 	RefreshSkewSecs            int
 	ExtraHeaders               map[string]config.HeaderValue
@@ -95,6 +96,7 @@ func Normalize(cfg config.DownstreamAuthCfg, httpClient *http.Client) (*Provider
 		DeviceTokenURL:             cfg.DeviceTokenURL,
 		DeviceVerifyURL:            cfg.DeviceVerifyURL,
 		DeviceExchangeRedirect:     cfg.DeviceExchangeRedirect,
+		DeviceRequestFormat:        cfg.DeviceRequestFormat,
 		ClientID:                   cfg.ClientID,
 		ClientSecret:               cfg.ClientSecret,
 		Scopes:                     cfg.Scopes,
@@ -169,6 +171,12 @@ func Normalize(cfg config.DownstreamAuthCfg, httpClient *http.Client) (*Provider
 	case FlowDevice:
 		if p.DeviceAuthURL == "" || p.DeviceTokenURL == "" || p.DeviceVerifyURL == "" {
 			return nil, fmt.Errorf("oauth auth: device flow requires device_auth_url, device_token_url and device_verify_url")
+		}
+		if p.DeviceRequestFormat == "" {
+			p.DeviceRequestFormat = config.DeviceRequestFormatJSON
+		}
+		if p.DeviceRequestFormat != config.DeviceRequestFormatJSON && p.DeviceRequestFormat != config.DeviceRequestFormatForm {
+			return nil, fmt.Errorf("oauth auth: device_request_format %q must be \"json\" or \"form\"", p.DeviceRequestFormat)
 		}
 		for label, u := range map[string]string{"device_auth_url": p.DeviceAuthURL, "device_token_url": p.DeviceTokenURL} {
 			if err := p.validateEndpoint(u, label); err != nil {

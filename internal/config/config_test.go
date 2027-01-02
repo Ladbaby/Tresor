@@ -259,3 +259,58 @@ func TestExpandTilde_EdgeCases(t *testing.T) {
 		}
 	}
 }
+
+// TestDeviceRequestFormatRoundTrip verifies the declarative device request
+// encoding survives YAML and JSON, so a recipe can select RFC 8628 form bodies
+// for providers whose device endpoints reject JSON.
+func TestDeviceRequestFormatRoundTrip(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	data := `downstreams:
+  - id: fictional
+    auth:
+      type: oauth
+      flow: device
+      device_auth_url: https://auth.example/device/code
+      device_token_url: https://auth.example/token
+      device_verify_url: https://accounts.example/device
+      device_request_format: form
+`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Downstreams[0].Auth
+	if a.DeviceRequestFormat != DeviceRequestFormatForm {
+		t.Fatalf("device_request_format = %q, want form", a.DeviceRequestFormat)
+	}
+	encoded, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got DownstreamAuthCfg
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DeviceRequestFormat != DeviceRequestFormatForm {
+		t.Fatalf("round trip lost device_request_format: %+v", got)
+	}
+}
+
+// TestHeaderTemplatesCarryClientSpelling checks the client_os/client_arch
+// variables exist alongside Go's names, so a recipe's User-Agent can say
+// "macos; aarch64" without hardcoding the host.
+func TestHeaderTemplatesCarryClientSpelling(t *testing.T) {
+	if err := ValidateHeaderValues(map[string]HeaderValue{
+		"User-Agent": {Template: "grok-shell/1.0.41 ({client_os}; {client_arch})"},
+	}); err != nil {
+		t.Fatalf("client template rejected: %v", err)
+	}
+	if err := ValidateHeaderValues(map[string]HeaderValue{
+		"User-Agent": {Template: "tool ({bogus})"},
+	}); err == nil {
+		t.Fatal("unknown template variable accepted")
+	}
+}

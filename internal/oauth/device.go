@@ -12,12 +12,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"tresor/internal/config"
 )
 
 // errSlowDown signals that the device-token endpoint asked the client to
 // slow its polling cadence (RFC 8628 "slow_down"). It is not a terminal
 // error; pollDevice uses it to increase the poll interval.
 var errSlowDown = errors.New("slow_down")
+
+// slowDownError carries the interval the server asked for, when it named one.
+type slowDownError struct{ interval int }
+
+func (e *slowDownError) Error() string        { return "slow_down" }
+func (e *slowDownError) Is(target error) bool { return target == errSlowDown }
 
 // flexInt accepts a JSON value that may be either a number or a numeric
 // string (e.g. "5"). Some providers — ChatGPT in particular — return numeric
@@ -98,6 +106,57 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// deviceRequestBody encodes a device-flow request in the provider's declared
+// format. JSON is the default because OpenAI's device endpoints require it;
+// "form" is RFC 8628's application/x-www-form-urlencoded body, which standard
+// providers such as xAI require (they reject JSON with HTTP 415).
+func deviceRequestBody(p *Provider, fields map[string]string) ([]byte, string) {
+	if p.DeviceRequestFormat == config.DeviceRequestFormatForm {
+		values := url.Values{}
+		for k, v := range fields {
+			if v != "" {
+				values.Set(k, v)
+			}
+		}
+		return []byte(values.Encode()), "application/x-www-form-urlencoded"
+	}
+	payload := map[string]interface{}{}
+	for k, v := range fields {
+		if v != "" {
+			payload[k] = v
+		}
+	}
+	body, _ := json.Marshal(payload)
+	return body, "application/json"
+}
+
+// devicePollFields is the poll body in provider terms. RFC 8628's form grant
+// carries grant_type, client_id and device_code; ChatGPT's JSON flow also
+// carries the device_auth_id and user_code it issued.
+func devicePollFields(p *Provider, pl *pendingLogin) map[string]string {
+	fields := map[string]string{}
+	if p.DeviceRequestFormat == config.DeviceRequestFormatForm {
+		if p.ClientID != "" {
+			fields["client_id"] = p.ClientID
+		}
+		if pl.DeviceCode != "" {
+			fields["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code"
+			fields["device_code"] = pl.DeviceCode
+		}
+		return fields
+	}
+	if pl.DeviceAuthID != "" {
+		fields["device_auth_id"] = pl.DeviceAuthID
+	}
+	if pl.DeviceCode != "" {
+		fields["device_code"] = pl.DeviceCode
+	}
+	if pl.UserCode != "" {
+		fields["user_code"] = pl.UserCode
+	}
+	return fields
+}
+
 // requestDeviceLogin requests a device code from the provider and starts a
 // background poller. It populates pl with the user-facing code and polling
 // state.
@@ -105,20 +164,20 @@ func (m *Manager) requestDeviceLogin(p *Provider, pl *pendingLogin) (*pendingLog
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	payload := map[string]interface{}{}
+	fields := map[string]string{}
 	if p.ClientID != "" {
-		payload["client_id"] = p.ClientID
+		fields["client_id"] = p.ClientID
 	}
 	if p.Scopes != "" {
-		payload["scope"] = p.Scopes
+		fields["scope"] = p.Scopes
 	}
-	body, _ := json.Marshal(payload)
+	body, contentType := deviceRequestBody(p, fields)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.DeviceAuthURL, bytes.NewReader(body))
 	if err != nil {
 		return pl, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
 	client := restrictedClient(m.httpClient(), p.validateEndpoint)
 	resp, err := client.Do(req)
@@ -135,11 +194,13 @@ func (m *Manager) requestDeviceLogin(p *Provider, pl *pendingLogin) (*pendingLog
 	}
 
 	var dc struct {
-		DeviceAuthID string  `json:"device_auth_id"`
-		UserCode     string  `json:"user_code"`
-		Interval     flexInt `json:"interval"`
-		ExpiresIn    flexInt `json:"expires_in"`
-		DeviceCode   string  `json:"device_code"`
+		DeviceAuthID            string  `json:"device_auth_id"`
+		UserCode                string  `json:"user_code"`
+		Interval                flexInt `json:"interval"`
+		ExpiresIn               flexInt `json:"expires_in"`
+		DeviceCode              string  `json:"device_code"`
+		VerificationURI         string  `json:"verification_uri"`
+		VerificationURIComplete string  `json:"verification_uri_complete"`
 	}
 	if err := json.Unmarshal(rb, &dc); err != nil {
 		return pl, fmt.Errorf("parse device auth response: %w", err)
@@ -151,6 +212,16 @@ func (m *Manager) requestDeviceLogin(p *Provider, pl *pendingLogin) (*pendingLog
 	pl.DeviceCode = dc.DeviceCode
 	pl.DeviceAuthID = dc.DeviceAuthID
 	pl.DevicePollURL = p.DeviceTokenURL
+	if dc.ExpiresIn > 0 {
+		pl.ExpiresIn = time.Duration(dc.ExpiresIn) * time.Second
+	}
+	if v := firstNonEmpty(dc.VerificationURIComplete, dc.VerificationURI); v != "" {
+		// A response-supplied verification page must pass the same endpoint
+		// policy as the configured one before the UI may open it.
+		if err := p.validateEndpoint(v, "verification_uri"); err == nil {
+			pl.VerificationURL = v
+		}
+	}
 	if dc.Interval < 1 {
 		dc.Interval = 5
 	}
@@ -171,7 +242,13 @@ func (m *Manager) pollDevice(p *Provider, pl *pendingLogin, interval int, ctx co
 		interval = int(deviceMinPollInterval.Seconds())
 	}
 	delay := time.Duration(interval) * time.Second
-	deadline := time.Now().Add(devicePollTimeout)
+	// RFC 8628 gives the device code a lifetime in expires_in; a provider that
+	// states a shorter one than our ceiling must not keep us polling past it.
+	timeout := devicePollTimeout
+	if pl.ExpiresIn > 0 && pl.ExpiresIn < timeout {
+		timeout = pl.ExpiresIn
+	}
+	deadline := time.Now().Add(timeout)
 
 	for {
 		select {
@@ -183,9 +260,17 @@ func (m *Manager) pollDevice(p *Provider, pl *pendingLogin, interval int, ctx co
 			m.failPending(pl, "device code login timed out — try again")
 			return
 		}
-		if m.pollOnce(p, pl) {
-			// Server requested a slower cadence — double the interval (RFC 8628).
-			delay *= 2
+		if slow := m.pollOnce(p, pl); slow != nil {
+			// Server requested a slower cadence. RFC 8628 lets it name the new
+			// minimum interval; when it does not, double our own (capped at 60s).
+			if slow.interval > 0 {
+				delay = time.Duration(slow.interval) * time.Second
+			} else {
+				delay *= 2
+			}
+			if delay < time.Duration(interval)*time.Second {
+				delay = time.Duration(interval) * time.Second
+			}
 			if delay > 60*time.Second {
 				delay = 60 * time.Second
 			}
@@ -195,23 +280,27 @@ func (m *Manager) pollDevice(p *Provider, pl *pendingLogin, interval int, ctx co
 
 // pollOnce performs a single device-token poll. On success it exchanges
 // (ChatGPT-style) if an authorization code came back, then saves the token.
-// Returns true when the server requested a slower poll cadence (slow_down).
-func (m *Manager) pollOnce(p *Provider, pl *pendingLogin) bool {
+// Returns the slow_down request when the server asked for a slower cadence.
+func (m *Manager) pollOnce(p *Provider, pl *pendingLogin) *slowDownError {
 	tr, err, pendingCode := m.devicePoll(p, pl)
 	if err != nil {
 		if errors.Is(err, errSlowDown) {
-			return true // signal pollDevice to increase delay
+			var slow *slowDownError
+			if errors.As(err, &slow) {
+				return slow
+			}
+			return &slowDownError{}
 		}
 		// Only terminal errors fail the login; "authorization_pending" is
 		// the normal polling state.
 		if isTerminalDeviceError(err) {
 			m.failPending(pl, err.Error())
 		}
-		return false
+		return nil
 	}
 	if tr == nil && !pendingCode {
 		// Still waiting (authorization_pending) — keep polling.
-		return false
+		return nil
 	}
 	if pendingCode {
 		// ChatGPT flow: the poll response carries an authorization_code and
@@ -220,28 +309,28 @@ func (m *Manager) pollOnce(p *Provider, pl *pendingLogin) bool {
 		// though the device flow's other endpoints are all device_* fields.
 		if p.TokenURL == "" {
 			m.failPending(pl, "device flow returned an authorization_code but no token_url is configured — add token_url to the downstream's auth block; it is the token-exchange endpoint, which is distinct from device_token_url")
-			return false
+			return nil
 		}
 		form := deviceExchangeForm(p, pl, tr)
 		tr, err = m.postToken(p, form)
 		if err != nil {
 			m.failPending(pl, err.Error())
-			return false
+			return nil
 		}
 	}
 
 	if p.RequireRefreshToken && tr.RefreshToken == "" {
 		m.failPending(pl, "OAuth token response missing refresh_token")
-		return false
+		return nil
 	}
 	tok := m.buildTokenRow(pl.DownstreamID, p, tr)
 	if err := m.store.SaveOAuthToken(tok); err != nil {
 		m.failPending(pl, err.Error())
-		return false
+		return nil
 	}
 	pl.Status = "success"
 	m.completePending(pl)
-	return false
+	return nil
 }
 
 // devicePoll posts to the device-token URL. Returns the parsed token
@@ -251,23 +340,14 @@ func (m *Manager) devicePoll(p *Provider, pl *pendingLogin) (*tokenResponse, err
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	payload := map[string]interface{}{}
-	if pl.DeviceAuthID != "" {
-		payload["device_auth_id"] = pl.DeviceAuthID
-	}
-	if pl.DeviceCode != "" {
-		payload["device_code"] = pl.DeviceCode
-	}
-	if pl.UserCode != "" {
-		payload["user_code"] = pl.UserCode
-	}
-	body, _ := json.Marshal(payload)
+	fields := devicePollFields(p, pl)
+	body, contentType := deviceRequestBody(p, fields)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pl.DevicePollURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err, false
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
 	client := restrictedClient(m.httpClient(), p.validateEndpoint)
 	resp, err := client.Do(req)
@@ -282,20 +362,32 @@ func (m *Manager) devicePoll(p *Provider, pl *pendingLogin) (*tokenResponse, err
 
 	// Reference alignment: OpenAI signals "not authorized yet" with a 403 or
 	// 404 on the device-token endpoint, without a meaningful body. Treat those
-	// as pending unconditionally — this matches the known-good client, which
-	// checks the status code before inspecting the body. Every other status
-	// falls through to the body-driven state machine below.
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+	// as pending — but only in the JSON flow, whose protocol has no error body
+	// on those statuses. An RFC 8628 ("form") provider answers 403/404 with a
+	// real error (or because the endpoint is wrong); polling it for the whole
+	// device-code lifetime would hammer auth.x.ai with ~180 useless requests.
+	if p.DeviceRequestFormat != config.DeviceRequestFormatForm &&
+		(resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound) {
 		return nil, nil, false
+	}
+	if resp.StatusCode != http.StatusOK && len(rb) == 0 {
+		// A non-200 with no body is a refusal we cannot classify as pending;
+		// report it rather than polling forever.
+		return nil, fmt.Errorf("device token endpoint returned %s", resp.Status), false
 	}
 
 	var dr struct {
 		Error             flexError `json:"error"`
 		ErrorMessage      string    `json:"error_description"`
 		AccessToken       string    `json:"access_token"`
+		RefreshToken      string    `json:"refresh_token"`
+		IDToken           string    `json:"id_token"`
+		TokenType         string    `json:"token_type"`
+		Scope             string    `json:"scope"`
 		AuthorizationCode string    `json:"authorization_code"`
 		CodeVerifier      string    `json:"code_verifier"`
 		ExpiresIn         flexInt   `json:"expires_in"`
+		Interval          flexInt   `json:"interval"`
 	}
 	if err := json.Unmarshal(rb, &dr); err != nil {
 		return nil, fmt.Errorf("parse device poll response: %w", err), false
@@ -308,10 +400,17 @@ func (m *Manager) devicePoll(p *Provider, pl *pendingLogin) (*tokenResponse, err
 
 	switch {
 	case dr.AccessToken != "":
+		tokenType := dr.TokenType
+		if tokenType == "" {
+			tokenType = "Bearer"
+		}
 		return &tokenResponse{
-			AccessToken: dr.AccessToken,
-			TokenType:   "Bearer",
-			ExpiresIn:   int64(dr.ExpiresIn),
+			AccessToken:  dr.AccessToken,
+			RefreshToken: dr.RefreshToken,
+			IDToken:      dr.IDToken,
+			TokenType:    tokenType,
+			Scope:        dr.Scope,
+			ExpiresIn:    int64(dr.ExpiresIn),
 		}, nil, false
 	case dr.AuthorizationCode != "":
 		// ChatGPT-style: exchange the authorization code afterwards
@@ -324,8 +423,9 @@ func (m *Manager) devicePoll(p *Provider, pl *pendingLogin) (*tokenResponse, err
 	case errCode == "authorization_pending" || errCode == "deviceauth_authorization_pending":
 		return nil, nil, false
 	case errCode == "slow_down":
-		// RFC 8628: signal pollDevice to increase the poll interval.
-		return nil, errSlowDown, false
+		// RFC 8628: signal pollDevice to increase the poll interval. A provider
+		// that names the new minimum interval wins over the client's own.
+		return nil, &slowDownError{interval: int(dr.Interval)}, false
 	case errCode == "expired_token":
 		return nil, fmt.Errorf("device code expired"), false
 	default:
